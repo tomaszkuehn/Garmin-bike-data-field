@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Manifest aplikacji Connect IQ: pole danych roweru dla Garmin Forerunner 245 / 245 Music. -->
+<iq:manifest version="3" xmlns:iq="http://www.garmin.com/xml/connectiq">
+    <iq:application entry="BikeFieldApp"
+                    id="b1c3ec03e6f245a78c9d0e1f2a3b45d6"
+                    name="@Strings.AppName"
+                    launcherIcon="@Drawables.LauncherIcon"
+                    type="datafield"
+                    minSdkVersion="3.3.0">
+
+        <iq:products>
+            <iq:product id="fr245"/>
+            <iq:product id="fr245m"/>
+        </iq:products>
+
+        <iq:languages>
+            <iq:language>pol</iq:language>
+        </iq:languages>
+    </iq:application>
+</iq:manifest>

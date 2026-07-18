@@ -1,0 +1,7 @@
+# Jungle file for BikeScreen data field (Connect IQ, FR245 API level 3.3.0)
+# Build: monkeyc -f monkey.jungle -d fr245 -o bin/BikeField-fr245.iq -e -y developer_key.der -w --disable-v2-opcodes
+
+project.manifest = manifest.xml
+
+base.sourcePath = source
+base.resourcePath = resources

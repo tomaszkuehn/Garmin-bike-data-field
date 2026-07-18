@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string id="AppName">BikeScreen Field</string>
+    <string id="Description">Custom bike data field: dystans, strefy tetna, czas, wysilek aero/ana, wykres tetna 20m, predkosc GPS.</string>
+</resources>

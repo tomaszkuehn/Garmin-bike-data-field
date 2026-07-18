@@ -1,0 +1,21 @@
+# Connect IQ build artifacts
+bin/
+*.iq
+*.prg
+*.prg.debug.xml
+*.mir
+
+# Developer signing keys - NEVER commit
+developer_key.der
+developer_key.pem
+*.der
+*.pem
+
+# IJFW / session files
+.ijfw/
+session-*.md
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
