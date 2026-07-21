@@ -1024,77 +1024,72 @@ class BikeDataField extends WatchUi.DataField {
                     "grad" + gradStr, Graphics.TEXT_JUSTIFY_RIGHT);
 
         // ---- Bottom: Climb Efficiency (replaces the clock) ----
-        // Big readout = the ACTIVELY MEASURED slot (or "---" if none active).
-        // Compact line below = BOTH slots with their last (persisted) values;
-        // the pause-selected slot is marked with "*".
+        // P1 (stored/last) left, live CE "~" center, P2 (stored/last) right.
+        // Center shows "---" when no profile is active. All FONT_MEDIUM.
         var medH = Graphics.getFontHeight(Graphics.FONT_MEDIUM);
         var a = mSlotArmed;
-        var big = "---";
-        var arrow = "";
+
+        var storedT = new [CLIMB_SLOTS];
+        var beaten = new [CLIMB_SLOTS];
+        for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
+            beaten[s] = mSlotBeaten[s];
+            if (mSlotCe[s] != null) {
+                var ar = "";
+                if (mSlotPrev[s] != null && mSlotCe[s] > mSlotPrev[s] + 0.05) { ar = "^"; }
+                else if (mSlotPrev[s] != null && mSlotCe[s] < mSlotPrev[s] - 0.05) { ar = "v"; }
+                storedT[s] = (mSlotCe[s] * 100.0).toFloat().format("%d") + ar;
+                if (mSlotStored[s] != null && mSlotCe[s] > mSlotStored[s].toFloat()) {
+                    beaten[s] = true;
+                }
+            } else if (mSlotStored[s] != null) {
+                storedT[s] = (mSlotStored[s] * 100.0).toFloat().format("%d") + "-";
+            } else {
+                storedT[s] = "--";
+            }
+        }
+
+        var centerT = "---";
         if (mClimbActive) {
             var wMin = (nowMs - mClimbStartMs) / 60000.0;
             if (wMin > 0.0 && mSlotHrN[a] > 0 && mSlotAscent[a] > 0.0) {
                 var vam = mSlotAscent[a] / wMin;
                 var aHr = mSlotHrSum[a] / mSlotHrN[a].toFloat();
                 if (aHr > 0.0) {
-                    big = ((vam / aHr) * 100.0).toFloat().format("%d");
-                    arrow = "~";
+                    centerT = ((vam / aHr) * 100.0).toFloat().format("%d") + "~";
                 }
             }
         }
+
+        dc.setColor(beaten[0] ? Graphics.COLOR_GREEN : Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(w / 4, h - medH - 22, Graphics.FONT_SMALL,
+                    "P1 " + storedT[0], Graphics.TEXT_JUSTIFY_CENTER);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        if (mClimbActive) {
-            dc.drawText(w / 2, h - medH - 22, Graphics.FONT_MEDIUM,
-                        "P" + (a + 1).format("%d") + " " + big + arrow, Graphics.TEXT_JUSTIFY_CENTER);
-        } else {
-            dc.drawText(w / 2, h - medH - 22, Graphics.FONT_MEDIUM,
-                        "---", Graphics.TEXT_JUSTIFY_CENTER);
-        }
-        // GPS stability label — always visible (green/yellow/red), centered,
+        dc.drawText(w / 2, h - medH - 12, Graphics.FONT_MEDIUM,
+                    centerT, Graphics.TEXT_JUSTIFY_CENTER);
+        dc.setColor(beaten[1] ? Graphics.COLOR_GREEN : Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText((3 * w) / 4, h - medH - 22, Graphics.FONT_SMALL,
+                    "P2 " + storedT[1], Graphics.TEXT_JUSTIFY_CENTER);
+        // GPS stability label — always visible, centered,
         // 10px + font-height above the HR readout's top edge. FONT_SMALL like
         // the activity timer.
-        var stabColor = Graphics.COLOR_GREEN;
-        if (mGpsStab == 1) { stabColor = Graphics.COLOR_YELLOW; }
-        else if (mGpsStab == 2) { stabColor = Graphics.COLOR_RED; }
+        // Green/yellow/red per altitude-variance when GPS is available; gray when no fix.
+        var stabColor;
+        if (alt == null) {
+            stabColor = Graphics.COLOR_DK_GRAY;
+        } else {
+            stabColor = Graphics.COLOR_GREEN;
+            if (mGpsStab == 1) { stabColor = Graphics.COLOR_YELLOW; }
+            else if (mGpsStab == 2) { stabColor = Graphics.COLOR_RED; }
+        }
         dc.setColor(stabColor, Graphics.COLOR_TRANSPARENT);
         var gpsY = (10 + yOff) - 3 - mFontSmallH;
         if (gpsY < 0) { gpsY = 0; }
         dc.drawText(w / 2, gpsY, Graphics.FONT_SMALL, "GPS", Graphics.TEXT_JUSTIFY_CENTER);
 
-        // Compact 2-slot line at the very bottom (centered, X-limited).
-        // No star marker (active slot shown one line above). If this session's
-        // CE beats the stored best, "P1"/"P2" is green, value white.
-        var bottomY = h - xtinyH - 4;
-        var slotW = (w / (CLIMB_SLOTS + 1)).toNumber();   // divide screen width
-        for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
-            var t = "--";
-            var beaten = mSlotBeaten[s];
-            if (mSlotCe[s] != null) {
-                var ar = "";
-                if (mSlotPrev[s] != null && mSlotCe[s] > mSlotPrev[s] + 0.05) { ar = "^"; }
-                else if (mSlotPrev[s] != null && mSlotCe[s] < mSlotPrev[s] - 0.05) { ar = "v"; }
-                t = (mSlotCe[s] * 100.0).toFloat().format("%d") + ar;
-                if (mSlotStored[s] != null && mSlotCe[s] > mSlotStored[s].toFloat()) {
-                    beaten = true;
-                }
-            } else if (mSlotStored[s] != null) {
-                t = (mSlotStored[s] * 100.0).toFloat().format("%d") + "-";
-            }
-            var sx = (w / 2) - slotW + (s * slotW);
-            // P1/P2 label: green if this session beat stored best, else white.
-            dc.setColor(beaten ? Graphics.COLOR_GREEN : Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(sx, bottomY, Graphics.FONT_XTINY, "P" + (s + 1).format("%d"), Graphics.TEXT_JUSTIFY_RIGHT);
-            // CE value: always white.
-            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-            dc.drawText(sx + 2, bottomY, Graphics.FONT_XTINY, t, Graphics.TEXT_JUSTIFY_LEFT);
-        }
-
         // ---- HR bar graph: last 10 min, zone-colored bars (req 2) ----
         var gh = ((42 + ghAdd) * 0.7).toNumber();   // 15% shorter
         var top = (50 + yOff).toNumber();         // shifted down on full screen
         drawHrGraph(dc, w, h, top, gh);
-
-        // ---- Full-screen: CE now occupies the bottom (replaces the clock) ----
     }
 
     // Small filled red heart centered at (cx, cy), where s is the half-width.
@@ -1180,14 +1175,16 @@ class BikeDataField extends WatchUi.DataField {
                 nPts = nPts + 1;
             }
             if (nPts >= 2) {
-                // Double-thickness line: top pixel orange, pixel below black.
+                // 4px-thick line: three orange pixels + black shadow below.
                 dc.setColor(Graphics.COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
                 for (var i = 0; i < nPts - 1; i = i + 1) {
+                    dc.drawLine(pts[i][0], pts[i][1] - 1, pts[i + 1][0], pts[i + 1][1] - 1);
                     dc.drawLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+                    dc.drawLine(pts[i][0], pts[i][1] + 1, pts[i + 1][0], pts[i + 1][1] + 1);
                 }
                 dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
                 for (var i = 0; i < nPts - 1; i = i + 1) {
-                    dc.drawLine(pts[i][0], pts[i][1] + 1, pts[i + 1][0], pts[i + 1][1] + 1);
+                    dc.drawLine(pts[i][0], pts[i][1] + 2, pts[i + 1][0], pts[i + 1][1] + 2);
                 }
             }
         }
