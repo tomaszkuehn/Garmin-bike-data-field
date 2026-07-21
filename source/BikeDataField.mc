@@ -57,10 +57,16 @@ class BikeDataField extends WatchUi.DataField {
     const CLIMB_SLOT_WAIT_MS  = 2000;   // wait after 4 taps to see if user wants P2 (switch)
     const CLIMB_END_GUARD_MS  = 30000;  // ignore GPS auto-end for this long after start
     const ALT_AVG_N            = 10;     // moving-average window for GPS altitude smoothing
-    var mAltBuf as Array<Float or Null>;  // ring buffer of recent alt readings
+    const ALT_LOG_MAX           = 7200;   // max 1s altitude samples (2h climb)
+    const ALT_LOG_INTERVAL_MS  = 1000;   // log altitude every 1s during a climb
+    var mAltBuf as Array<Float or Null>;  // ring buffer of recent alt readings (for moving avg)
     var mAltBufN as Number;            // count of valid entries in mAltBuf
     var mAltBufIdx as Number;          // next write position in mAltBuf
     var mAltAvg as Float or Null;      // smoothed altitude (moving average)
+    var mAltLogT as Array<Number or Null>;  // 1s altitude log: timestamps (ms since climb start)
+    var mAltLogA as Array<Float or Null>;   // 1s altitude log: smoothed altitude values (m)
+    var mAltLogN as Number;            // number of valid entries in the log
+    var mAltLogLastMs as Number;       // last log timestamp (for 1s interval)
     var mSlotArmed as Number;          // currently-measured / last-locked slot
     var mClimbPhase as Number;         // 0=idle, 1=waiting for END of P1/P2, 2=waiting for P2 after 4 taps
     var mPrevTimerState as Number or Null; // previous timerState (detect PAUSE)
@@ -169,6 +175,10 @@ class BikeDataField extends WatchUi.DataField {
         mAltBufN = 0;
         mAltBufIdx = 0;
         mAltAvg = null;
+        mAltLogT = new [ALT_LOG_MAX];
+        mAltLogA = new [ALT_LOG_MAX];
+        mAltLogN = 0;
+        mAltLogLastMs = 0;
         mClimbActive = false;
         mClimbStartMs = 0;
         mClimbEndSince = 0;
@@ -502,6 +512,8 @@ class BikeDataField extends WatchUi.DataField {
                 mSlotPrev[mSlotArmed] = mSlotStored[mSlotArmed]; // trend base = stored best
                 mClimbStartMs = nowMs;
                 mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
+                mAltLogN = 0;               // clear altitude log
+                mAltLogLastMs = 0;
                 // Double vibration to confirm auto-start (GPS match).
                 if (Attention has :vibrate) {
                     Attention.vibrate([
@@ -520,6 +532,15 @@ class BikeDataField extends WatchUi.DataField {
             if (hr != null && hr > 0) {
                 mSlotHrSum[mSlotArmed] = mSlotHrSum[mSlotArmed] + hr.toFloat();
                 mSlotHrN[mSlotArmed] = mSlotHrN[mSlotArmed] + 1;
+            }
+            // Log smoothed altitude every 1s for post-hoc CE via linear regression.
+            if (mAltLogLastMs == 0 || (nowMs - mAltLogLastMs) >= ALT_LOG_INTERVAL_MS) {
+                if (mAltLogN < ALT_LOG_MAX) {
+                    mAltLogT[mAltLogN] = nowMs - mClimbStartMs;
+                    mAltLogA[mAltLogN] = sAlt;
+                    mAltLogN = mAltLogN + 1;
+                }
+                mAltLogLastMs = nowMs;
             }
             // Auto-end: GPS matches the saved END marker for this slot
             // (but not within the first CLIMB_END_GUARD_MS after start, so a
@@ -597,6 +618,8 @@ class BikeDataField extends WatchUi.DataField {
         Application.getApp().setProperty("ce_slot_" + s.format("%d"), null);
         mClimbStartMs = nowMs;
         mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
+        mAltLogN = 0;               // clear altitude log for fresh climb
+        mAltLogLastMs = 0;
         // Save the GPS START marker (for auto-start on future rides).
         var pos = Position.getInfo();
         if (pos != null && (pos has :position) && pos.position != null) {
@@ -616,12 +639,37 @@ class BikeDataField extends WatchUi.DataField {
         }
     }
 
+    // Compute VAM (m/min) from the 1s altitude log using linear regression.
+    // Linear regression slope = best VAM estimate (robust to GPS noise,
+    // unlike sum-of-dAlt which accumulates noise). Returns 0.0 if too few
+    // samples. Uses the least-squares formula:
+    //   slope = (N*Σxy - Σx*Σy) / (N*Σxx - (Σx)²)
+    // where x = time (minutes), y = altitude (m).
+    function computeVamFromLog() as Float {
+        var n = mAltLogN;
+        if (n < 5) { return 0.0; }   // need at least 5 samples for meaningful slope
+        var sx = 0.0;     // Σx (time in minutes)
+        var sy = 0.0;     // Σy (altitude)
+        var sxy = 0.0;    // Σxy
+        var sxx = 0.0;    // Σxx
+        for (var i = 0; i < n; i = i + 1) {
+            var x = mAltLogT[i].toFloat() / 60000.0;   // ms -> minutes
+            var y = mAltLogA[i].toFloat();
+            sx = sx + x;
+            sy = sy + y;
+            sxy = sxy + (x * y);
+            sxx = sxx + (x * x);
+        }
+        var denom = (n.toFloat() * sxx) - (sx * sx);
+        if (denom <= 0.0) { return 0.0; }
+        var slope = ((n.toFloat() * sxy) - (sx * sy)) / denom;   // m/min = VAM
+        if (slope < 0.0) { slope = 0.0; }   // climbing only
+        return slope;
+    }
+
     // Lock the climb: record its END GPS position (persisted + in-memory),
-    // compute CE = (VAM / avgHR) for the armed slot, and store it ONLY if it
-    // is better than the previously stored best (higher CE = more efficient).
-    // Persisted via Application.setProperty (survives activity end + watch
-    // restart). autoEnd = true when triggered by GPS END marker match (double
-    // vibration); false when triggered by 2-tap manual end or barometric end.
+    // compute CE from the 1s altitude log via linear regression (VAM slope),
+    // and store it ONLY if it is better than the previously stored best.
     function lockClimb(nowMs as Number, autoEnd as Boolean) as Void {
         var a = mSlotArmed;
         var epos = Position.getInfo();
@@ -633,8 +681,7 @@ class BikeDataField extends WatchUi.DataField {
             Application.getApp().setProperty("climb_end_lon_" + a.format("%d"), mMarkerEndLon[a]);
         }
         var winMin = (nowMs - mClimbStartMs) / 60000.0;
-        var vam = 0.0;
-        if (winMin > 0.0) { vam = mSlotAscent[a] / winMin; }
+        var vam = computeVamFromLog();   // VAM from linear regression (robust to GPS noise)
         if (mSlotHrN[a] > 0 && mSlotHrSum[a] > 0.0 && vam > 0.0) {
             var avgHr = mSlotHrSum[a] / mSlotHrN[a].toFloat();
             if (avgHr > 0.0) {
