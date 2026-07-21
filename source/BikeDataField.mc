@@ -30,6 +30,7 @@ class BikeDataField extends WatchUi.DataField {
 
     // ---- State ------------------------------------------------------------
     var mHrBuckets as Array<BikeDataField or Number or Null>;  // max HR per 10s bucket
+    var mAltBuckets as Array<Float or Null>;   // last altitude per 10s bucket (m)
     var mBucketStartMs as Number;
     var mLastBucketFlushMs as Number;
     var mMaxHr as Number;              // max HR for zone coloring
@@ -40,6 +41,7 @@ class BikeDataField extends WatchUi.DataField {
     var mLastScreenMs as Number;       // last time the SCREEN (graph + HR number) refreshed
     var mShownHr as Number or Null;    // HR value shown on screen (frozen for 30s)
     var mShownBuckets as Array<BikeDataField or Number or Null>;  // graph snapshot shown for 30s
+    var mShownAltBuckets as Array<Float or Null>;  // altitude graph snapshot shown for 30s
     var mShownTimer as Number or Null;  // timer snapshot (frozen for 30s, saves redraws)
     var mShownDist as Number or Null;   // distance snapshot (frozen for 30s)
     var mFontSmallH as Number;         // cached FONT_SMALL height
@@ -51,22 +53,31 @@ class BikeDataField extends WatchUi.DataField {
     const CLIMB_END_GRAD    = 0.5;    // gradient (%) held low to end a climb
     const CLIMB_END_HOLD_MS = 8000;   // must stay below END this long to finish
     const LAP_SEQ_MS        = 800;    // window to group LAP presses into a sequence
-    const CLIMB_TAP_MS       = 4000;   // max gap (ms) allowed between consecutive START/STOP taps
+    const CLIMB_TAP_MS       = 4000;   // max gap (ms) between consecutive START/STOP taps
+    const CLIMB_SLOT_WAIT_MS  = 2000;   // wait after 4 taps to see if user wants P2 (switch)
+    const CLIMB_END_GUARD_MS  = 30000;  // ignore GPS auto-end for this long after start
+    const ALT_AVG_N            = 10;     // moving-average window for GPS altitude smoothing
+    var mAltBuf as Array<Float or Null>;  // ring buffer of recent alt readings
+    var mAltBufN as Number;            // count of valid entries in mAltBuf
+    var mAltBufIdx as Number;          // next write position in mAltBuf
+    var mAltAvg as Float or Null;      // smoothed altitude (moving average)
     var mSlotArmed as Number;          // currently-measured / last-locked slot
+    var mClimbPhase as Number;         // 0=idle, 1=waiting for END of P1/P2, 2=waiting for P2 after 4 taps
     var mPrevTimerState as Number or Null; // previous timerState (detect PAUSE)
     var mPauseT as Array<Number>;      // recent START/STOP timestamps (max 6)
     var mPauseN as Number;             // count in mPauseT
     var mPausePending as Boolean;      // awaiting pause-sequence settle
-    var mEndArmed as Boolean;          // a 2/3-pause define is active; next lone pause = end climb
     var mMarkerLat as Array<Float or Null>;  // persisted climb-start lat per slot
     var mMarkerLon as Array<Float or Null>;  // persisted climb-start lon per slot
+    var mMarkerEndLat as Array<Float or Null>; // persisted climb-END lat per slot
+    var mMarkerEndLon as Array<Float or Null>; // persisted climb-END lon per slot
     var mSlotAscent as Array<Float>;   // accumulated ascent (m) per slot
     var mSlotHrSum as Array<Float>;    // HR sum per slot
     var mSlotHrN as Array<Number>;    // HR sample count per slot
     var mSlotCe as Array<Float or Null>;   // locked CE this session per slot
     var mSlotStored as Array<Float or Null>; // CE persisted from previous session
     var mSlotPrev as Array<Float or Null>;   // previous-session value (for trend)
-    var mLastAlt as Float or Null;     // last altitude reading
+    var mLastAlt as Float or Null;     // last altitude reading (raw)
     var mGradPct as Float;             // smoothed gradient %
     var mClimbActive as Boolean;       // currently accumulating into armed slot
     var mClimbStartMs as Number;       // climb start time
@@ -77,12 +88,19 @@ class BikeDataField extends WatchUi.DataField {
     var mPressN as Number;             // count in mPressT
     var mPressPending as Boolean;      // awaiting sequence settle
     var mPrevTimer as Number;          // previous timerTime (detect new session)
+    var mEndArmed as Boolean;          // armed for END of a defined slot (P1/P2)
+    var mWaitSlotMs as Number;         // >0 = waiting CLIMB_SLOT_WAIT_MS after 4 taps for P2
+    var mClimbEndGuardMs as Number;    // ignore auto-end while < this after climb start
 
     function initialize() {
         DataField.initialize();
         mHrBuckets = new [GRAPH_BUCKETS];
         for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
             mHrBuckets[i] = 0;
+        }
+        mAltBuckets = new [GRAPH_BUCKETS];
+        for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
+            mAltBuckets[i] = 0.0f;
         }
         mBucketStartMs = 0;
         mLastBucketFlushMs = 0;
@@ -97,17 +115,24 @@ class BikeDataField extends WatchUi.DataField {
         for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
             mShownBuckets[i] = 0;
         }
+        mShownAltBuckets = new [GRAPH_BUCKETS];
+        for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
+            mShownAltBuckets[i] = 0.0f;
+        }
         mShownTimer = null;
         mShownDist = null;
         mFontSmallH = Graphics.getFontHeight(Graphics.FONT_SMALL);
         mFontLargeH = Graphics.getFontHeight(Graphics.FONT_LARGE);
 
         mSlotArmed = 0;
+        mClimbPhase = 0;
         mPrevTimerState = null;
         mPauseT = [0, 0, 0, 0, 0, 0];
         mPauseN = 0;
         mPausePending = false;
         mEndArmed = false;
+        mWaitSlotMs = 0;
+        mClimbEndGuardMs = 0;
         mSlotAscent = [0.0f, 0.0f];
         mSlotHrSum = [0.0f, 0.0f];
         mSlotHrN = [0, 0];
@@ -125,14 +150,25 @@ class BikeDataField extends WatchUi.DataField {
         }
         mMarkerLat = [null, null];
         mMarkerLon = [null, null];
+        mMarkerEndLat = [null, null];
+        mMarkerEndLon = [null, null];
         for (var i = 0; i < CLIMB_SLOTS; i = i + 1) {
             var la = Application.getApp().getProperty("climb_lat_" + i.format("%d"));
             var lo = Application.getApp().getProperty("climb_lon_" + i.format("%d"));
             mMarkerLat[i] = (la instanceof Number) ? (la as Number).toFloat() : null;
             mMarkerLon[i] = (lo instanceof Number) ? (lo as Number).toFloat() : null;
+            var ela = Application.getApp().getProperty("climb_end_lat_" + i.format("%d"));
+            var elo = Application.getApp().getProperty("climb_end_lon_" + i.format("%d"));
+            mMarkerEndLat[i] = (ela instanceof Number) ? (ela as Number).toFloat() : null;
+            mMarkerEndLon[i] = (elo instanceof Number) ? (elo as Number).toFloat() : null;
         }
         mLastAlt = null;
         mGradPct = 0.0;
+        mAltBuf = new [ALT_AVG_N];
+        for (var i = 0; i < ALT_AVG_N; i = i + 1) { mAltBuf[i] = 0.0f; }
+        mAltBufN = 0;
+        mAltBufIdx = 0;
+        mAltAvg = null;
         mClimbActive = false;
         mClimbStartMs = 0;
         mClimbEndSince = 0;
@@ -262,7 +298,10 @@ class BikeDataField extends WatchUi.DataField {
 }
 
     // ---- Data maintenance -------------------------------------------------
-    function updateHrGraph(nowMs as Number, hr as Number or Null) as Void {
+    // Sample HR (max per 10s bucket) and altitude (last per 10s bucket) into
+    // parallel ring buffers. HR and altitude share the same time axis:
+    // one bucket = GRAPH_BUCKET_SEC seconds, advanced together.
+    function updateHrGraph(nowMs as Number, hr as Number or Null, alt as Float or Null) as Void {
         if (mBucketStartMs == 0) {
             mBucketStartMs = nowMs;
             mLastBucketFlushMs = nowMs;
@@ -273,13 +312,21 @@ class BikeDataField extends WatchUi.DataField {
                 mHrBuckets[curIdx] = hr;
             }
         }
+        if (alt != null && alt > 0.0) {
+            // Use the smoothed (moving-average) altitude for the graph to
+            // reduce GPS noise; fall back to raw if the avg isn't ready yet.
+            var a = (mAltAvg != null) ? mAltAvg : alt.toFloat();
+            mAltBuckets[curIdx] = a;
+        }
         var elapsed = nowMs - mLastBucketFlushMs;
         var advance = (elapsed / (GRAPH_BUCKET_SEC * 1000)).toNumber();
         if (advance >= 1) {
             for (var i = 0; i < GRAPH_BUCKETS - 1; i = i + 1) {
                 mHrBuckets[i] = mHrBuckets[i + 1];
+                mAltBuckets[i] = mAltBuckets[i + 1];
             }
             mHrBuckets[GRAPH_BUCKETS - 1] = 0;
+            mAltBuckets[GRAPH_BUCKETS - 1] = 0.0f;
             mLastBucketFlushMs = mLastBucketFlushMs + (advance * GRAPH_BUCKET_SEC * 1000);
         }
     }
@@ -406,14 +453,32 @@ class BikeDataField extends WatchUi.DataField {
     }
 
     // Per-sample climb detection + accumulation into the armed slot.
+    // Push a raw altitude reading into the ring buffer and return the moving
+    // average (smoothed altitude). Reduces GPS altitude noise (~sqrt(N)).
+    function pushAltAvg(alt as Float) as Float {
+        mAltBuf[mAltBufIdx] = alt;
+        mAltBufIdx = (mAltBufIdx + 1) % ALT_AVG_N;
+        if (mAltBufN < ALT_AVG_N) { mAltBufN = mAltBufN + 1; }
+        var sum = 0.0;
+        for (var i = 0; i < mAltBufN; i = i + 1) {
+            sum = sum + mAltBuf[i];
+        }
+        return (sum / mAltBufN.toFloat()).toFloat();
+    }
+
+    // Per-sample climb detection + accumulation into the armed slot.
     // Start when smoothed gradient >= START; accumulate positive ascent + HR.
     // End when gradient stays below END for END_HOLD_MS, then lock CE.
     function accumulateClimbSlots(nowMs as Number, hr as Number or Null, alt as Float or Null) as Void {
         if (alt == null) { return; }
 
+        // Smooth the raw GPS altitude with a moving average to cut noise.
+        var sAlt = pushAltAvg(alt.toFloat());
+        mAltAvg = sAlt;
+
         var dAlt = 0.0;
         if (mLastAlt != null && mLastClimbMs > 0) {
-            dAlt = alt - mLastAlt;
+            dAlt = sAlt - mLastAlt;
             var dMs = nowMs - mLastClimbMs;
             if (dMs > 0) {
                 var rate = dAlt / (dMs / 1000.0);   // m/s vertical
@@ -421,22 +486,29 @@ class BikeDataField extends WatchUi.DataField {
             }
         }
 
-        if (mGradPct >= CLIMB_START_GRAD && !mClimbActive) {
-            // Only record a climb if it matches a SAVED GPS marker (<50 m).
-            // No GPS match => ignore it entirely (no fallback, no auto-cycle).
+        if (!mClimbActive) {
+            // Auto-start: begins when GPS matches a SAVED START marker (<50 m).
+            // Gradient is ignored -- the profile starts at the GPS marker
+            // regardless of slope (works on stairs, flat approach, etc.).
             var slot = matchClimbMarker();
             if (slot >= 0) {
                 mSlotArmed = slot;
                 mClimbActive = true;
-                mEndArmed = true;
                 mClimbEndSince = 0;
                 mSlotAscent[mSlotArmed] = 0.0f;
                 mSlotHrSum[mSlotArmed] = 0.0f;
                 mSlotHrN[mSlotArmed] = 0;
+                mSlotCe[mSlotArmed] = null;              // clear live CE
+                mSlotPrev[mSlotArmed] = mSlotStored[mSlotArmed]; // trend base = stored best
                 mClimbStartMs = nowMs;
-                // One short vibration to confirm climb registration started.
+                mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
+                // Double vibration to confirm auto-start (GPS match).
                 if (Attention has :vibrate) {
-                    Attention.vibrate([new Attention.VibeProfile(100, 100)]);
+                    Attention.vibrate([
+                        new Attention.VibeProfile(100, 100),
+                        new Attention.VibeProfile(80, 0),
+                        new Attention.VibeProfile(100, 100)
+                    ]);
                 }
             }
         }
@@ -449,17 +521,21 @@ class BikeDataField extends WatchUi.DataField {
                 mSlotHrSum[mSlotArmed] = mSlotHrSum[mSlotArmed] + hr.toFloat();
                 mSlotHrN[mSlotArmed] = mSlotHrN[mSlotArmed] + 1;
             }
-            if (mGradPct < CLIMB_END_GRAD) {
-                if (mClimbEndSince == 0) { mClimbEndSince = nowMs; }
-                else if (nowMs - mClimbEndSince >= CLIMB_END_HOLD_MS) {
-                    lockClimb(nowMs);
+            // Auto-end: GPS matches the saved END marker for this slot
+            // (but not within the first CLIMB_END_GUARD_MS after start, so a
+            // START marker that is near the END marker doesn't end instantly).
+            if (mMarkerEndLat[mSlotArmed] != null && mMarkerEndLon[mSlotArmed] != null) {
+                if (nowMs - mClimbEndGuardMs >= CLIMB_END_GUARD_MS) {
+                    if (matchClimbEndMarker() == mSlotArmed) {
+                        lockClimb(nowMs, true);   // auto-end (double vibration)
+                    }
                 }
-            } else {
-                mClimbEndSince = 0;
             }
+            // No barometric end: a registered profile ends only via 2 taps
+            // (manual) or GPS END marker match, regardless of gradient.
         }
 
-        mLastAlt = alt;
+        mLastAlt = sAlt;      // store smoothed altitude (not raw)
         mLastClimbMs = nowMs;
     }
 
@@ -483,19 +559,45 @@ class BikeDataField extends WatchUi.DataField {
         return -1;
     }
 
-    // Redefine a slot's GPS marker from the current position (used by the
-    // pause sequence: 2 pauses -> slot 0, 3 pauses -> slot 1). Persisted.
-    // Also ARMS the slot (mSlotArmed) and STARTS measuring it from here,
-    // so the 2/3-pause gesture both defines and begins the climb.
+    // Find a persisted climb-END marker near the current position.
+    // Returns the matching slot index, or -1 if none / GPS unavailable.
+    function matchClimbEndMarker() as Number {
+        var pos = Position.getInfo();
+        if (pos == null || !(pos has :position) || pos.position == null) { return -1; }
+        var deg = pos.position.toDegrees();
+        var lat = deg[0];
+        var lon = deg[1];
+        for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
+            if (mMarkerEndLat[s] != null && mMarkerEndLon[s] != null) {
+                var dLat = (lat - mMarkerEndLat[s]) * 111000.0;
+                var dLon = (lon - mMarkerEndLon[s]) * 111000.0 * Math.cos(lat * 3.14159265 / 180.0);
+                var d = Math.sqrt(dLat * dLat + dLon * dLon);
+                if (d < 50.0) { return s; }
+            }
+        }
+        return -1;
+    }
+
+    // REGISTER a slot: start measuring NOW and save the GPS START marker
+    // (used by the pause sequence: 4 taps -> slot 0, 6 taps -> slot 1).
+    // Clears that slot's accumulated data + persisted CE (fresh profile),
+    // then immediately begins the climb so it shows on screen. The GPS END
+    // marker is saved later when the user ends the climb (2 taps).
     function redefineSlot(s as Number, nowMs as Number) as Void {
         mSlotArmed = s;
-        mEndArmed = true;
         mClimbActive = true;
         mClimbEndSince = 0;
+        // Wipe this slot's session data + persisted CE (fresh registration).
         mSlotAscent[s] = 0.0f;
         mSlotHrSum[s] = 0.0f;
         mSlotHrN[s] = 0;
+        mSlotCe[s] = null;
+        mSlotPrev[s] = null;
+        mSlotStored[s] = null;
+        Application.getApp().setProperty("ce_slot_" + s.format("%d"), null);
         mClimbStartMs = nowMs;
+        mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
+        // Save the GPS START marker (for auto-start on future rides).
         var pos = Position.getInfo();
         if (pos != null && (pos has :position) && pos.position != null) {
             var deg = pos.position.toDegrees();
@@ -503,22 +605,32 @@ class BikeDataField extends WatchUi.DataField {
             mMarkerLon[s] = deg[1].toFloat();
             Application.getApp().setProperty("climb_lat_" + s.format("%d"), mMarkerLat[s]);
             Application.getApp().setProperty("climb_lon_" + s.format("%d"), mMarkerLon[s]);
-        }
-        if (Attention has :vibrate) {
-            Attention.vibrate([new Attention.VibeProfile(100, 100)]);  // start confirm
+            if (Attention has :vibrate) {
+                Attention.vibrate([new Attention.VibeProfile(100, 100)]);  // registered + started
+            }
+        } else {
+            // No GPS fix -- start marker not saved; warn with two short vibes.
+            if (Attention has :vibrate) {
+                Attention.vibrate([new Attention.VibeProfile(80, 60), new Attention.VibeProfile(80, 60)]);
+            }
         }
     }
 
-    // Lock the climb: record its END GPS position (persisted), compute
-    // CE = (VAM / avgHR) for the armed slot, store it (persisted), and keep
-    // the previous-session value for trend display.
-    function lockClimb(nowMs as Number) as Void {
+    // Lock the climb: record its END GPS position (persisted + in-memory),
+    // compute CE = (VAM / avgHR) for the armed slot, and store it ONLY if it
+    // is better than the previously stored best (higher CE = more efficient).
+    // Persisted via Application.setProperty (survives activity end + watch
+    // restart). autoEnd = true when triggered by GPS END marker match (double
+    // vibration); false when triggered by 2-tap manual end or barometric end.
+    function lockClimb(nowMs as Number, autoEnd as Boolean) as Void {
         var a = mSlotArmed;
         var epos = Position.getInfo();
         if (epos != null && (epos has :position) && epos.position != null) {
             var edeg = epos.position.toDegrees();
-            Application.getApp().setProperty("climb_end_lat_" + a.format("%d"), edeg[0].toFloat());
-            Application.getApp().setProperty("climb_end_lon_" + a.format("%d"), edeg[1].toFloat());
+            mMarkerEndLat[a] = edeg[0].toFloat();
+            mMarkerEndLon[a] = edeg[1].toFloat();
+            Application.getApp().setProperty("climb_end_lat_" + a.format("%d"), mMarkerEndLat[a]);
+            Application.getApp().setProperty("climb_end_lon_" + a.format("%d"), mMarkerEndLon[a]);
         }
         var winMin = (nowMs - mClimbStartMs) / 60000.0;
         var vam = 0.0;
@@ -527,22 +639,40 @@ class BikeDataField extends WatchUi.DataField {
             var avgHr = mSlotHrSum[a] / mSlotHrN[a].toFloat();
             if (avgHr > 0.0) {
                 var ce = (vam / avgHr).toFloat();
-                mSlotPrev[a] = mSlotStored[a];   // previous session (before overwrite)
                 mSlotCe[a] = ce;                 // this session (locked)
-                mSlotStored[a] = ce;             // now current
-                Application.getApp().setProperty("ce_slot_" + a.format("%d"), ce);
-                // Two short vibrations to confirm the climb was recorded.
+                // Keep the BEST CE: only overwrite stored if this is better
+                // (higher CE = more efficient climb) or there is no stored value.
+                var prevStored = mSlotStored[a];
+                if (prevStored == null || ce > prevStored.toFloat()) {
+                    mSlotPrev[a] = prevStored;     // previous best (for trend arrow)
+                    mSlotStored[a] = ce;           // new best
+                    Application.getApp().setProperty("ce_slot_" + a.format("%d"), ce);
+                } else {
+                    mSlotPrev[a] = prevStored;     // stored stays (this was worse)
+                }
+                // Vibration: double for auto-end, single-pair for manual/baro end.
                 if (Attention has :vibrate) {
-                    Attention.vibrate([
-                        new Attention.VibeProfile(100, 100),
-                        new Attention.VibeProfile(80, 0),
-                        new Attention.VibeProfile(100, 100)
-                    ]);
+                    if (autoEnd) {
+                        Attention.vibrate([
+                            new Attention.VibeProfile(100, 100),
+                            new Attention.VibeProfile(80, 0),
+                            new Attention.VibeProfile(100, 100),
+                            new Attention.VibeProfile(80, 0),
+                            new Attention.VibeProfile(100, 100)
+                        ]);
+                    } else {
+                        Attention.vibrate([
+                            new Attention.VibeProfile(100, 100),
+                            new Attention.VibeProfile(80, 0),
+                            new Attention.VibeProfile(100, 100)
+                        ]);
+                    }
                 }
             }
         }
         mClimbActive = false;
         mClimbEndSince = 0;
+        mClimbEndGuardMs = 0;
         mEndArmed = false;
     }
 
@@ -618,8 +748,11 @@ class BikeDataField extends WatchUi.DataField {
             mAnaerobicTe = (ap * SIM_ANE_MAX).toFloat();
         }
 
-        // Sample HR into the graph buckets every 10s (handled inside updateHrGraph).
-        updateHrGraph(nowMs, hr);
+        // altitude (barometric) -- used by HR/alt graph + climb tracking
+        var alt = (info != null) ? info.altitude : null;
+
+        // Sample HR + altitude into the graph buckets every 10s.
+        updateHrGraph(nowMs, hr, alt);
         // Accumulate computed training effect from HR (API 3.3.0 has no TE field).
         // Skip in simulation mode, where TE is set directly above.
         if (!SIM_MODE) {
@@ -627,7 +760,6 @@ class BikeDataField extends WatchUi.DataField {
         }
 
         // Climb Efficiency (MTB, no power meter): 2 slots (P1/P2).
-        var alt = (info != null) ? info.altitude : null;
 
         // Detect a brand-new session (timer wrapped) and reset in-session slots
         // while KEEPING persisted previous-session values.
@@ -642,21 +774,21 @@ class BikeDataField extends WatchUi.DataField {
                 }
                 mClimbActive = false;
                 mClimbEndSince = 0;
+                mClimbEndGuardMs = 0;
                 mPrevLap = null;
             }
             mPrevTimer = tt;
         }
 
-        // Manual slot DEFINITION via START/STOP. timerState is readable in a
+        // Manual slot REGISTRATION via START/STOP. timerState is readable in a
         // data field (unlike the remapped LAP button). Each BUTTON PRESS
-        // (RUNNING<->PAUSED) is ONE tap -- a "pause" and its "resume"
-        // are two presses = two taps, which is what "2 pauses" means.
-        // We act AS SOON AS the expected tap count is reached, because on
-        // FR245 onUpdate stops firing while the timer is paused.
-        //   4 presses -> define P1 (slot 0) and start measuring
-        //   6 presses -> define P2 (slot 1) and start measuring
-        // A 2-press AFTER a 4/6 define ends the climb (locks + saves
-        // end GPS). So: 4 presses at the base, climb, 2 presses at the top.
+        // (RUNNING<->PAUSED) is ONE tap.
+        //   4 taps  -> register + START P1 (save START GPS, clear data, begin
+        //              measuring). Then wait CLIMB_SLOT_WAIT_MS: if 2 more
+        //              taps arrive within the wait -> switch to P2 instead.
+        //   6 taps  -> register + START P2.
+        //   2 taps while a climb is ACTIVELY measuring -> END that climb
+        //              (lock CE + save END GPS marker for auto-end next time).
         if (info != null && info.timerState != null) {
             var ts = info.timerState;
             if (mPrevTimerState != null && ts != mPrevTimerState) {
@@ -673,31 +805,45 @@ class BikeDataField extends WatchUi.DataField {
                     mPauseT[mPauseN] = nowMs;
                     mPauseN = mPauseN + 1;
                 }
-                if (mPauseN == 4) {
-                    redefineSlot(0, nowMs);   // P1 defined + started
-                    mPausePending = true;    // keep pending to accumulate toward 2 presses to END
-                    mPauseN = 0;             // reset for 2-press END
-                } else if (mPauseN == 6) {
-                    redefineSlot(1, nowMs);   // P2 defined + started
-                    mPausePending = true;    // keep pending to accumulate toward 2 presses to END
-                    mPauseN = 0;             // reset for 2-press END
-                } else if (mPauseN == 2) {
-                    if (mEndArmed) {
-                        lockClimb(nowMs);     // END of climb (manual)
-                        mEndArmed = false;
+
+                if (mClimbActive) {
+                    // a climb is measuring: 2 taps -> END it (save END GPS marker)
+                    if (mPauseN == 2) {
+                        lockClimb(nowMs, false);   // manual end
                         mPauseN = 0;
                         mPausePending = false;
-                    } else {
-                        mPausePending = true;  // lone 2 => waiting for more (toward 4/6)
+                        mWaitSlotMs = 0;
+                    }
+                } else if (mWaitSlotMs > 0) {
+                    // waiting after 4 taps: a 5th+6th tap within the window -> P2
+                    if (mPauseN >= 6) {
+                        redefineSlot(1, nowMs);   // register + start P2
+                        mPauseN = 0;
+                        mPausePending = false;
+                        mWaitSlotMs = 0;
                     }
                 } else {
-                    mPausePending = true;   // accumulating toward 4/6
+                    // no climb active yet: accumulate toward 4 (P1) / 6 (P2)
+                    if (mPauseN == 4) {
+                        // Start the 2s wait; if no further taps, register P1.
+                        mWaitSlotMs = nowMs;
+                    }
+                    mPausePending = true;
                 }
             }
             mPrevTimerState = ts;
         }
-        // Drop an incomplete (non-armed) sequence once its window expires.
-        if (mPausePending && !mEndArmed) {
+        // Commit P1 if the 2s wait after 4 taps expires with no P2 switch.
+        if (mWaitSlotMs > 0 && !mClimbActive) {
+            if (nowMs - mWaitSlotMs >= CLIMB_SLOT_WAIT_MS) {
+                redefineSlot(0, nowMs);   // register P1 (GPS marker + wipe)
+                mPauseN = 0;
+                mPausePending = false;
+                mWaitSlotMs = 0;
+            }
+        }
+        // Drop an incomplete (non-active, non-waiting) sequence once its window expires.
+        if (mPausePending && !mClimbActive && mWaitSlotMs == 0) {
             if (nowMs - mPauseT[0] >= CLIMB_TAP_MS) {
                 mPauseN = 0;
                 mPausePending = false;
@@ -719,6 +865,7 @@ class BikeDataField extends WatchUi.DataField {
             mShownDist = (info != null) ? info.elapsedDistance : null;
             for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
                 mShownBuckets[i] = mHrBuckets[i];
+                mShownAltBuckets[i] = mAltBuckets[i];
             }
             mLastScreenMs = nowMs;
         }
@@ -849,6 +996,15 @@ class BikeDataField extends WatchUi.DataField {
         var top = (50 + yOff).toNumber();         // shifted down on full screen
         drawHrGraph(dc, w, h, top, gh);
 
+        // ---- DEBUG: raw + smoothed altitude + gradient (just above graph bottom, centered) ----
+        dc.setColor(Graphics.COLOR_YELLOW, Graphics.COLOR_TRANSPARENT);
+        var altLive = (info != null && info.altitude != null) ? info.altitude : 0.0;
+        var altSm = (mAltAvg != null) ? mAltAvg : 0.0;
+        var dbgY = top + gh - xtinyH - 2;
+        dc.drawText(w / 2, dbgY, Graphics.FONT_XTINY,
+                    "r" + altLive.format("%.1f") + " s" + altSm.format("%.1f") + " g" + mGradPct.format("%.1f"),
+                    Graphics.TEXT_JUSTIFY_CENTER);
+
         // ---- Full-screen: CE now occupies the bottom (replaces the clock) ----
     }
 
@@ -905,6 +1061,46 @@ class BikeDataField extends WatchUi.DataField {
             if (barH < 1) { barH = 1; }
             dc.setColor(zoneColor(zoneForHr(v)), Graphics.COLOR_TRANSPARENT);
             dc.fillRectangle(x, top + gh - barH, barW, barH);
+        }
+
+        // Altitude line overlay, scaled independently to fill the Y axis.
+        // Same time axis as HR (one point per 10s bucket). Cyan, thin polyline.
+        var altMax = 0.0f;
+        var altMin = 99999.0f;
+        var haveAlt = false;
+        for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
+            var av = mShownAltBuckets[i];
+            if (av != null && av > 0.0) {
+                haveAlt = true;
+                if (av > altMax) { altMax = av; }
+                if (av < altMin) { altMin = av; }
+            }
+        }
+        if (haveAlt) {
+            var altRange = altMax - altMin;
+            if (altRange <= 0.0) { altRange = 1.0; }
+            var pts = new [GRAPH_BUCKETS];
+            var nPts = 0;
+            for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
+                var av = mShownAltBuckets[i];
+                if (av == null || av <= 0.0) { continue; }
+                var x = left + (i * barW) + (barW / 2);
+                var norm = (av - altMin) / altRange;
+                var y = top + gh - 1 - (norm * (gh - 2));
+                pts[nPts] = [x, y.toNumber()];
+                nPts = nPts + 1;
+            }
+            if (nPts >= 2) {
+                // Double-thickness line: top pixel orange, pixel below black.
+                dc.setColor(Graphics.COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
+                for (var i = 0; i < nPts - 1; i = i + 1) {
+                    dc.drawLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
+                }
+                dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+                for (var i = 0; i < nPts - 1; i = i + 1) {
+                    dc.drawLine(pts[i][0], pts[i][1] + 1, pts[i + 1][0], pts[i + 1][1] + 1);
+                }
+            }
         }
         // (max-HR number removed per req 2)
     }
