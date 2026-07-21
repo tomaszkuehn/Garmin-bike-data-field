@@ -57,16 +57,15 @@ class BikeDataField extends WatchUi.DataField {
     const CLIMB_SLOT_WAIT_MS  = 2000;   // wait after 4 taps to see if user wants P2 (switch)
     const CLIMB_END_GUARD_MS  = 30000;  // ignore GPS auto-end for this long after start
     const ALT_AVG_N            = 10;     // moving-average window for GPS altitude smoothing
-    const ALT_LOG_MAX           = 7200;   // max 1s altitude samples (2h climb)
-    const ALT_LOG_INTERVAL_MS  = 1000;   // log altitude every 1s during a climb
     var mAltBuf as Array<Float or Null>;  // ring buffer of recent alt readings (for moving avg)
     var mAltBufN as Number;            // count of valid entries in mAltBuf
     var mAltBufIdx as Number;          // next write position in mAltBuf
     var mAltAvg as Float or Null;      // smoothed altitude (moving average)
-    var mAltLogT as Array<Number or Null>;  // 1s altitude log: timestamps (ms since climb start)
-    var mAltLogA as Array<Float or Null>;   // 1s altitude log: smoothed altitude values (m)
-    var mAltLogN as Number;            // number of valid entries in the log
-    var mAltLogLastMs as Number;       // last log timestamp (for 1s interval)
+    var mGpsStab as Number;            // GPS stability: 0=green (stable), 1=yellow, 2=red
+    var mAltStart as Float or Null;    // smoothed alt at climb start (for 2-point VAM)
+    var mSlotAltStart as Array<Float or Null>;  // persisted avg alt-start per slot
+    var mSlotAltEnd as Array<Float or Null>;    // persisted avg alt-end per slot
+    var mSlotAltN as Array<Number>;    // number of rides contributing to the avg per slot
     var mSlotArmed as Number;          // currently-measured / last-locked slot
     var mClimbPhase as Number;         // 0=idle, 1=waiting for END of P1/P2, 2=waiting for P2 after 4 taps
     var mPrevTimerState as Number or Null; // previous timerState (detect PAUSE)
@@ -82,7 +81,9 @@ class BikeDataField extends WatchUi.DataField {
     var mSlotHrN as Array<Number>;    // HR sample count per slot
     var mSlotCe as Array<Float or Null>;   // locked CE this session per slot
     var mSlotStored as Array<Float or Null>; // CE persisted from previous session
+    var mSlotCeStab as Array<Number or Null>;     // GPS stability (0/1/2) of the stored best CE
     var mSlotPrev as Array<Float or Null>;   // previous-session value (for trend)
+    var mSlotBeaten as Array<Boolean>;     // true if this session beat the stored best
     var mLastAlt as Float or Null;     // last altitude reading (raw)
     var mGradPct as Float;             // smoothed gradient %
     var mClimbActive as Boolean;       // currently accumulating into armed slot
@@ -144,15 +145,19 @@ class BikeDataField extends WatchUi.DataField {
         mSlotHrN = [0, 0];
         mSlotCe = new [CLIMB_SLOTS];
         mSlotStored = new [CLIMB_SLOTS];
+        mSlotCeStab = new [CLIMB_SLOTS];
         mSlotPrev = new [CLIMB_SLOTS];
+        mSlotBeaten = [false, false];
         for (var i = 0; i < CLIMB_SLOTS; i = i + 1) {
             mSlotAscent[i] = 0.0f;
             mSlotHrSum[i] = 0.0f;
             mSlotHrN[i] = 0;
             mSlotCe[i] = null;
+            mSlotCeStab[i] = 2;
+            mSlotBeaten[i] = false;
             var sv = Application.getApp().getProperty("ce_slot_" + i.format("%d"));
             mSlotStored[i] = (sv instanceof Number) ? (sv as Number).toFloat() : null;
-                mSlotPrev[i] = mSlotStored[i];
+            mSlotPrev[i] = mSlotStored[i];
         }
         mMarkerLat = [null, null];
         mMarkerLon = [null, null];
@@ -175,10 +180,19 @@ class BikeDataField extends WatchUi.DataField {
         mAltBufN = 0;
         mAltBufIdx = 0;
         mAltAvg = null;
-        mAltLogT = new [ALT_LOG_MAX];
-        mAltLogA = new [ALT_LOG_MAX];
-        mAltLogN = 0;
-        mAltLogLastMs = 0;
+        mGpsStab = 2;   // unknown until we have readings -> red
+        mAltStart = null;
+        mSlotAltStart = [null, null];
+        mSlotAltEnd = [null, null];
+        mSlotAltN = [0, 0];
+        for (var i = 0; i < CLIMB_SLOTS; i = i + 1) {
+            var asv = Application.getApp().getProperty("alt_start_" + i.format("%d"));
+            mSlotAltStart[i] = (asv instanceof Number) ? (asv as Number).toFloat() : null;
+            var aev = Application.getApp().getProperty("alt_end_" + i.format("%d"));
+            mSlotAltEnd[i] = (aev instanceof Number) ? (aev as Number).toFloat() : null;
+            var anv = Application.getApp().getProperty("alt_n_" + i.format("%d"));
+            mSlotAltN[i] = (anv instanceof Number) ? (anv as Number).toNumber() : 0;
+        }
         mClimbActive = false;
         mClimbStartMs = 0;
         mClimbEndSince = 0;
@@ -323,10 +337,7 @@ class BikeDataField extends WatchUi.DataField {
             }
         }
         if (alt != null && alt > 0.0) {
-            // Use the smoothed (moving-average) altitude for the graph to
-            // reduce GPS noise; fall back to raw if the avg isn't ready yet.
-            var a = (mAltAvg != null) ? mAltAvg : alt.toFloat();
-            mAltBuckets[curIdx] = a;
+            mAltBuckets[curIdx] = alt.toFloat();
         }
         var elapsed = nowMs - mLastBucketFlushMs;
         var advance = (elapsed / (GRAPH_BUCKET_SEC * 1000)).toNumber();
@@ -463,8 +474,8 @@ class BikeDataField extends WatchUi.DataField {
     }
 
     // Per-sample climb detection + accumulation into the armed slot.
-    // Push a raw altitude reading into the ring buffer and return the moving
-    // average (smoothed altitude). Reduces GPS altitude noise (~sqrt(N)).
+    // Push a raw altitude reading into the ring buffer, update GPS stability,
+    // and return the moving average (smoothed altitude).
     function pushAltAvg(alt as Float) as Float {
         mAltBuf[mAltBufIdx] = alt;
         mAltBufIdx = (mAltBufIdx + 1) % ALT_AVG_N;
@@ -473,7 +484,21 @@ class BikeDataField extends WatchUi.DataField {
         for (var i = 0; i < mAltBufN; i = i + 1) {
             sum = sum + mAltBuf[i];
         }
-        return (sum / mAltBufN.toFloat()).toFloat();
+        var avg = (sum / mAltBufN.toFloat()).toFloat();
+        // GPS stability from variance of the ring buffer (m²).
+        //   <2 m² (σ<1.4m) green, <8 m² (σ<2.8m) yellow, else red.
+        if (mAltBufN >= 4) {
+            var varSum = 0.0;
+            for (var i = 0; i < mAltBufN; i = i + 1) {
+                var d = mAltBuf[i] - avg;
+                varSum = varSum + (d * d);
+            }
+            var variance = varSum / mAltBufN.toFloat();
+            if (variance < 2.0) { mGpsStab = 0; }
+            else if (variance < 8.0) { mGpsStab = 1; }
+            else { mGpsStab = 2; }
+        }
+        return avg;
     }
 
     // Per-sample climb detection + accumulation into the armed slot.
@@ -512,8 +537,7 @@ class BikeDataField extends WatchUi.DataField {
                 mSlotPrev[mSlotArmed] = mSlotStored[mSlotArmed]; // trend base = stored best
                 mClimbStartMs = nowMs;
                 mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
-                mAltLogN = 0;               // clear altitude log
-                mAltLogLastMs = 0;
+                mAltStart = sAlt;           // capture smoothed alt at climb start
                 // Double vibration to confirm auto-start (GPS match).
                 if (Attention has :vibrate) {
                     Attention.vibrate([
@@ -532,15 +556,6 @@ class BikeDataField extends WatchUi.DataField {
             if (hr != null && hr > 0) {
                 mSlotHrSum[mSlotArmed] = mSlotHrSum[mSlotArmed] + hr.toFloat();
                 mSlotHrN[mSlotArmed] = mSlotHrN[mSlotArmed] + 1;
-            }
-            // Log smoothed altitude every 1s for post-hoc CE via linear regression.
-            if (mAltLogLastMs == 0 || (nowMs - mAltLogLastMs) >= ALT_LOG_INTERVAL_MS) {
-                if (mAltLogN < ALT_LOG_MAX) {
-                    mAltLogT[mAltLogN] = nowMs - mClimbStartMs;
-                    mAltLogA[mAltLogN] = sAlt;
-                    mAltLogN = mAltLogN + 1;
-                }
-                mAltLogLastMs = nowMs;
             }
             // Auto-end: GPS matches the saved END marker for this slot
             // (but not within the first CLIMB_END_GUARD_MS after start, so a
@@ -618,8 +633,7 @@ class BikeDataField extends WatchUi.DataField {
         Application.getApp().setProperty("ce_slot_" + s.format("%d"), null);
         mClimbStartMs = nowMs;
         mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
-        mAltLogN = 0;               // clear altitude log for fresh climb
-        mAltLogLastMs = 0;
+        mAltStart = mAltAvg;        // capture smoothed alt at climb start (may be null first)
         // Save the GPS START marker (for auto-start on future rides).
         var pos = Position.getInfo();
         if (pos != null && (pos has :position) && pos.position != null) {
@@ -639,37 +653,20 @@ class BikeDataField extends WatchUi.DataField {
         }
     }
 
-    // Compute VAM (m/min) from the 1s altitude log using linear regression.
-    // Linear regression slope = best VAM estimate (robust to GPS noise,
-    // unlike sum-of-dAlt which accumulates noise). Returns 0.0 if too few
-    // samples. Uses the least-squares formula:
-    //   slope = (N*Σxy - Σx*Σy) / (N*Σxx - (Σx)²)
-    // where x = time (minutes), y = altitude (m).
-    function computeVamFromLog() as Float {
-        var n = mAltLogN;
-        if (n < 5) { return 0.0; }   // need at least 5 samples for meaningful slope
-        var sx = 0.0;     // Σx (time in minutes)
-        var sy = 0.0;     // Σy (altitude)
-        var sxy = 0.0;    // Σxy
-        var sxx = 0.0;    // Σxx
-        for (var i = 0; i < n; i = i + 1) {
-            var x = mAltLogT[i].toFloat() / 60000.0;   // ms -> minutes
-            var y = mAltLogA[i].toFloat();
-            sx = sx + x;
-            sy = sy + y;
-            sxy = sxy + (x * y);
-            sxx = sxx + (x * x);
-        }
-        var denom = (n.toFloat() * sxx) - (sx * sx);
-        if (denom <= 0.0) { return 0.0; }
-        var slope = ((n.toFloat() * sxy) - (sx * sy)) / denom;   // m/min = VAM
-        if (slope < 0.0) { slope = 0.0; }   // climbing only
-        return slope;
+    // Compute VAM (m/min) from 2-point altitude: (altEnd - altStart) / time.
+    // altStart captured at climb start (mAltStart); altEnd = current mAltAvg.
+    function computeVam2pt(nowMs as Number) as Float {
+        if (mAltStart == null || mAltAvg == null) { return 0.0; }
+        var winMin = (nowMs - mClimbStartMs) / 60000.0;
+        if (winMin <= 0.0) { return 0.0; }
+        var vam = (mAltAvg.toFloat() - mAltStart.toFloat()) / winMin;
+        if (vam < 0.0) { vam = 0.0; }
+        return vam;
     }
 
     // Lock the climb: record its END GPS position (persisted + in-memory),
-    // compute CE from the 1s altitude log via linear regression (VAM slope),
-    // and store it ONLY if it is better than the previously stored best.
+    // compute CE from 2-point VAM, apply GPS-stability penalty, average
+    // alt-start/alt-end across rides, and store the BEST CE.
     function lockClimb(nowMs as Number, autoEnd as Boolean) as Void {
         var a = mSlotArmed;
         var epos = Position.getInfo();
@@ -680,22 +677,53 @@ class BikeDataField extends WatchUi.DataField {
             Application.getApp().setProperty("climb_end_lat_" + a.format("%d"), mMarkerEndLat[a]);
             Application.getApp().setProperty("climb_end_lon_" + a.format("%d"), mMarkerEndLon[a]);
         }
-        var winMin = (nowMs - mClimbStartMs) / 60000.0;
-        var vam = computeVamFromLog();   // VAM from linear regression (robust to GPS noise)
+        var vam = computeVam2pt(nowMs);
         if (mSlotHrN[a] > 0 && mSlotHrSum[a] > 0.0 && vam > 0.0) {
             var avgHr = mSlotHrSum[a] / mSlotHrN[a].toFloat();
             if (avgHr > 0.0) {
                 var ce = (vam / avgHr).toFloat();
-                mSlotCe[a] = ce;                 // this session (locked)
-                // Keep the BEST CE: only overwrite stored if this is better
-                // (higher CE = more efficient climb) or there is no stored value.
+                // GPS stability penalty: red -> subtract 5% before comparison.
+                if (mGpsStab == 2) { ce = ce * 0.95; }
+                mSlotCe[a] = ce;
+                mSlotCeStab[a] = mGpsStab;   // store stability with this CE
+                // Average alt-start / alt-end across rides for this slot.
+                var altEnd = (mAltAvg != null) ? mAltAvg.toFloat() : 0.0;
+                var altStart = (mAltStart != null) ? mAltStart.toFloat() : 0.0;
+                var n = mSlotAltN[a];
+                if (n == 0) {
+                    mSlotAltStart[a] = altStart;
+                    mSlotAltEnd[a] = altEnd;
+                } else {
+                    var prevS = (mSlotAltStart[a] != null) ? mSlotAltStart[a].toFloat() : altStart;
+                    var prevE = (mSlotAltEnd[a] != null) ? mSlotAltEnd[a].toFloat() : altEnd;
+                    mSlotAltStart[a] = ((prevS * n.toFloat()) + altStart) / (n.toFloat() + 1.0);
+                    mSlotAltEnd[a] = ((prevE * n.toFloat()) + altEnd) / (n.toFloat() + 1.0);
+                }
+                mSlotAltN[a] = n + 1;
+                Application.getApp().setProperty("alt_start_" + a.format("%d"), mSlotAltStart[a]);
+                Application.getApp().setProperty("alt_end_" + a.format("%d"), mSlotAltEnd[a]);
+                Application.getApp().setProperty("alt_n_" + a.format("%d"), mSlotAltN[a]);
+                // Recompute stored CE from averaged altitudes (more stable over time).
+                var avgWinMin = (nowMs - mClimbStartMs) / 60000.0;   // approx
+                if (mSlotAltStart[a] != null && mSlotAltEnd[a] != null && avgHr > 0.0) {
+                    var avgVam = (mSlotAltEnd[a].toFloat() - mSlotAltStart[a].toFloat()) / avgWinMin;
+                    if (avgVam > 0.0) {
+                        var avgCe = (avgVam / avgHr).toFloat();
+                        if (mGpsStab == 2) { avgCe = avgCe * 0.95; }
+                        ce = avgCe;   // use the averaged-altitude CE for comparison
+                        mSlotCe[a] = ce;
+                    }
+                }
+                // Keep the BEST CE.
                 var prevStored = mSlotStored[a];
                 if (prevStored == null || ce > prevStored.toFloat()) {
-                    mSlotPrev[a] = prevStored;     // previous best (for trend arrow)
-                    mSlotStored[a] = ce;           // new best
+                    mSlotPrev[a] = prevStored;
+                    mSlotStored[a] = ce;
+                    mSlotBeaten[a] = true;   // this session beat the stored best
                     Application.getApp().setProperty("ce_slot_" + a.format("%d"), ce);
+                    Application.getApp().setProperty("ce_stab_" + a.format("%d"), mGpsStab);
                 } else {
-                    mSlotPrev[a] = prevStored;     // stored stays (this was worse)
+                    mSlotPrev[a] = prevStored;
                 }
                 // Vibration: double for auto-end, single-pair for manual/baro end.
                 if (Attention has :vibrate) {
@@ -818,10 +846,12 @@ class BikeDataField extends WatchUi.DataField {
                     mSlotHrSum[i] = 0.0f;
                     mSlotHrN[i] = 0;
                     mSlotCe[i] = null;
+                    mSlotBeaten[i] = false;
                 }
                 mClimbActive = false;
                 mClimbEndSince = 0;
                 mClimbEndGuardMs = 0;
+                mAltStart = null;
                 mPrevLap = null;
             }
             mPrevTimer = tt;
@@ -1020,37 +1050,49 @@ class BikeDataField extends WatchUi.DataField {
             dc.drawText(w / 2, h - medH - 22, Graphics.FONT_MEDIUM,
                         "---", Graphics.TEXT_JUSTIFY_CENTER);
         }
+        // GPS stability label — always visible (green/yellow/red), centered,
+        // 10px + font-height above the HR readout's top edge. FONT_SMALL like
+        // the activity timer.
+        var stabColor = Graphics.COLOR_GREEN;
+        if (mGpsStab == 1) { stabColor = Graphics.COLOR_YELLOW; }
+        else if (mGpsStab == 2) { stabColor = Graphics.COLOR_RED; }
+        dc.setColor(stabColor, Graphics.COLOR_TRANSPARENT);
+        var gpsY = (10 + yOff) - 3 - mFontSmallH;
+        if (gpsY < 0) { gpsY = 0; }
+        dc.drawText(w / 2, gpsY, Graphics.FONT_SMALL, "GPS", Graphics.TEXT_JUSTIFY_CENTER);
 
         // Compact 2-slot line at the very bottom (centered, X-limited).
-        var line = "";
+        // No star marker (active slot shown one line above). If this session's
+        // CE beats the stored best, "P1"/"P2" is green, value white.
+        var bottomY = h - xtinyH - 4;
+        var slotW = (w / (CLIMB_SLOTS + 1)).toNumber();   // divide screen width
         for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
-            var mark = (s == mSlotArmed) ? "*" : " ";
             var t = "--";
+            var beaten = mSlotBeaten[s];
             if (mSlotCe[s] != null) {
                 var ar = "";
                 if (mSlotPrev[s] != null && mSlotCe[s] > mSlotPrev[s] + 0.05) { ar = "^"; }
                 else if (mSlotPrev[s] != null && mSlotCe[s] < mSlotPrev[s] - 0.05) { ar = "v"; }
                 t = (mSlotCe[s] * 100.0).toFloat().format("%d") + ar;
+                if (mSlotStored[s] != null && mSlotCe[s] > mSlotStored[s].toFloat()) {
+                    beaten = true;
+                }
             } else if (mSlotStored[s] != null) {
                 t = (mSlotStored[s] * 100.0).toFloat().format("%d") + "-";
             }
-            line = line + "P" + (s + 1).format("%d") + mark + t + "  ";
+            var sx = (w / 2) - slotW + (s * slotW);
+            // P1/P2 label: green if this session beat stored best, else white.
+            dc.setColor(beaten ? Graphics.COLOR_GREEN : Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(sx, bottomY, Graphics.FONT_XTINY, "P" + (s + 1).format("%d"), Graphics.TEXT_JUSTIFY_RIGHT);
+            // CE value: always white.
+            dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+            dc.drawText(sx + 2, bottomY, Graphics.FONT_XTINY, t, Graphics.TEXT_JUSTIFY_LEFT);
         }
-        dc.drawText(w / 2, h - xtinyH - 4, Graphics.FONT_XTINY, line, Graphics.TEXT_JUSTIFY_CENTER);
 
         // ---- HR bar graph: last 10 min, zone-colored bars (req 2) ----
         var gh = ((42 + ghAdd) * 0.7).toNumber();   // 15% shorter
         var top = (50 + yOff).toNumber();         // shifted down on full screen
         drawHrGraph(dc, w, h, top, gh);
-
-        // ---- DEBUG: raw + smoothed altitude + gradient (just above graph bottom, centered) ----
-        dc.setColor(Graphics.COLOR_YELLOW, Graphics.COLOR_TRANSPARENT);
-        var altLive = (info != null && info.altitude != null) ? info.altitude : 0.0;
-        var altSm = (mAltAvg != null) ? mAltAvg : 0.0;
-        var dbgY = top + gh - xtinyH - 2;
-        dc.drawText(w / 2, dbgY, Graphics.FONT_XTINY,
-                    "r" + altLive.format("%.1f") + " s" + altSm.format("%.1f") + " g" + mGradPct.format("%.1f"),
-                    Graphics.TEXT_JUSTIFY_CENTER);
 
         // ---- Full-screen: CE now occupies the bottom (replaces the clock) ----
     }
