@@ -6,13 +6,13 @@ GPS-based auto-start/end. Built on Connect IQ API 3.3.0.
 
 ## Build
 
+Primary: `./_build.sh` (WSL; SDK at `~/ciq84`, JDK at `~/jdk17`) — builds
+`bin/BikeField-fr245.iq` for fr245 + fr245m. Manual equivalent:
+
 ```powershell
-# WSL (monkeyc in ~/connect-iq-sdk)
-$sdk = '/home/pantomas/connect-iq-sdk/bin/monkeyc'
-# Device build (fr245 + fr245m):
-wsl -e bash -lc "cd /mnt/d/kody/garmin-bike-field && $sdk -f monkey.jungle -d fr245 -o bin/BikeField-fr245.iq -e -y developer_key.der -w --disable-v2-opcodes"
+wsl bash /mnt/d/kody/garmin-bike-field/_build.sh
 # Release build (stripped, all devices):
-wsl -e bash -lc "cd /mnt/d/kody/garmin-bike-field && $sdk -f monkey.jungle -o bin/BikeField.iq -e -r -y developer_key.der --disable-v2-opcodes"
+wsl -e bash -lc "cd /mnt/d/kody/garmin-bike-field && ~/ciq84/bin/monkeyc -f monkey.jungle -o bin/BikeField.iq -e -r -y developer_key.der --disable-v2-opcodes"
 ```
 
 Outputs: `bin/BikeField-fr245.iq` (device), `bin/BikeField.iq` (release).
@@ -23,40 +23,46 @@ Outputs: `bin/BikeField-fr245.iq` (device), `bin/BikeField.iq` (release).
   [timer]        [distance]
   [state]   [HR big]   [avg speed]
             [heart]    [grad ^N%]
-   [aer X.X]   [TE arcs]   [ane X.X]
+    [aer X.X]   [TE arcs]   [ane X.X]
         [HR bar graph + altitude line]
-        [r245.3 s243.1 g0.5]      <- debug (under graph)
-       [P1 123^  or  ---]
-     [P1*123^  P2--  ]
+      [1: 85-]  [92~]  [2: --]
 ```
 
 - **Top**: timer (left), distance (right), activity state marker (red=pause, green=run).
-- **Center-top**: HR (large, pink-red) with heart icon; avg speed + gradient (right).
+- **Center-top**: HR (large, pink-red) with heart icon; avg speed + gradient (right);
+  GPS label (green = fix, gray = no fix).
 - **TE arcs**: 6-segment aerobic (left arc) + anaerobic (right arc), green→red by intensity.
 - **Graph**: HR zone-colored bars (10 min, 10s/bucket, 30s screen refresh) + altitude overlay line (orange/black double-thickness, independently scaled Y).
-- **Bottom**: big readout = active slot CE (or `---` if idle); compact line = both slots with last CE values, armed slot marked `*`.
-- **Debug** (yellow, under graph): `r`=raw GPS alt, `s`=smoothed alt, `g`=gradient %.
+- **Bottom**: P1 stored best CE (left, `1:`), live CE while measuring (center, `~` suffix), P2 stored best CE (right, `2:`). Green slot color = this session beat the stored best.
 
 ## Climb Efficiency (CE)
 
 CE = VAM / avgHR, where VAM = total ascent / climb duration (m/min). Higher CE =
 more efficient climbing. Tracked per profile (P1/P2), persisted across sessions.
 
-### GPS altitude
+### Altitude (barometric)
 
-FR245 has **no barometer** — `info.altitude` is GPS-derived. A moving average
-(`ALT_AVG_N = 10` samples) smooths the noise (~±3m instead of ±10m). CE and the
-altitude graph use the smoothed value. Works best on climbs >50m ascent where
-signal exceeds GPS noise.
+FR245 **has a barometric altimeter** — `info.altitude` is the firmware-filtered
+barometric altitude (GPS-calibrated), already quite stable (~1 m). The field
+adds gentle **EMA smoothing** (`ALT_EMA_ALPHA = 0.20`): `ema = ema*0.8 + alt*0.2`.
+The smoothed value (`mAltEma`) feeds the altitude graph and all climb math
+(VAM/CE), so neither the graph line nor the computed profiles jump around.
 
 ## Climb profile registration & measurement
 
 ### Registration (first ride — defines a new profile)
 
+Presses = START/STOP toggles (RUNNING<->PAUSED transitions). Presses form a
+sequence with an **inter-tap gap budget**: a gap > `CLIMB_TAP_MS` (4 s) since
+the *previous* press resets the count — the whole sequence does NOT need to fit
+in one time window, so 6 presses at realistic ~1.2 s spacing (>6 s total) still
+count. From timer-stopped, 4/6 presses both end in PAUSED state; measurement
+accumulates only while the timer is ON (paused HR never pollutes the average).
+
 | Gesture | Action |
 |---------|--------|
-| **4 presses** (+ wait 2s) | Register + start **P1**: save GPS START marker, clear P1 data, begin measuring |
-| **6 presses** (4 + 2 within 2s) | Register + start **P2**: save GPS START marker, clear P2 data, begin measuring |
+| **4 presses**, then no press for 2 s | Register + start **P1**: save GPS START marker, clear P1 data, begin measuring. The 2 s commit deadline **slides** with every further press, so presses 5/6 can still switch to P2 |
+| **6 presses** | Register + start **P2** (immediately on the 6th press, no wait) |
 | **2 presses** (while measuring) | End climb: compute CE, save GPS END marker, store best CE |
 
 Registration clears the slot's data (fresh profile). The GPS START marker is
@@ -81,16 +87,51 @@ On lock, CE is stored only if it's **better** (higher = more efficient) than the
 previously stored best, or if there's no stored value yet. Trend arrow (`^`/`v`)
 shows improvement vs previous best.
 
-### Persistence
+### Persistence (survives activity end + watch restart)
 
-All profile data saved via `Application.setProperty` — survives activity end
-and watch restart:
+All profile data is stored via **`Application.Storage.setValue/getValue`**
+(API 2.4+; NOT the deprecated `setProperty/getProperty`). Stored keys per slot
+(0 = P1, 1 = P2):
 
-- `ce_slot_0` / `ce_slot_1` — best CE per slot
-- `climb_lat_0` / `climb_lon_0` — GPS START marker per slot
-- `climb_end_lat_0` / `climb_end_lon_0` — GPS END marker per slot
+| Key | Type stored | Content |
+|-----|-------------|---------|
+| `ce_slot_0/1` | Float | best CE (only overwritten when beaten) |
+| `ce_stab_0/1` | Number | GPS stability (0-2) of the stored best CE |
+| `climb_lat_0/1`, `climb_lon_0/1` | Float | GPS START marker |
+| `climb_end_lat_0/1`, `climb_end_lon_0/1` | Float | GPS END marker |
+| `alt_start_0/1`, `alt_end_0/1` | Float | averaged start/end altitude |
+| `alt_n_0/1` | Number | ride count contributing to the averages |
 
-Loaded in `initialize()`.
+All keys are loaded once in `initialize()` into in-memory arrays
+(`mSlotStored`, `mMarkerLat/Lon`, ...). During a session only **writes** happen
+(best CE beaten, marker saved at registration/end); nothing is reloaded
+mid-session, so a stale read can never clobber valid in-memory data.
+
+#### The Float/Number bug (why profiles "disappeared" after restart)
+
+Monkey C treats `Number`, `Float` and `Long` as **three distinct,
+non-interchangeable types**. CE, GPS markers and averaged altitudes are all
+stored as **Floats** (e.g. `storeNum("ce_slot_0", ce)` where `ce = (vam/avgHr).toFloat()`),
+but the read helper was:
+
+```monkeyc
+function readNum(key) {
+    var v = Application.Storage.getValue(key);
+    return (v instanceof Number) ? v : null;   // BUG: Float -> false -> null!
+}
+```
+
+`v instanceof Number` is **false** for a Float, so every Float key read back as
+`null`. Result: data was written correctly to flash, but after a restart
+`initialize()` loaded `mSlotStored[i] = null` → the screen showed `--` and GPS
+markers (auto-start/end) were gone too. Only the two keys stored as Number
+(`alt_n_*`, `ce_stab_*`) survived.
+
+**Fix:** `readNum` accepts all three numeric types
+(`v instanceof Number / Float / Long`) and returns them; callers use
+`.toFloat()` / `.toNumber()` which all three types provide. Data written by the
+broken version is still in flash as Floats and is read correctly by the fixed
+version — no re-registration needed.
 
 ## Training Effect (TE)
 
@@ -119,10 +160,10 @@ Computed from HR via Bannister TRIMP model (API 3.3.0 doesn't expose
 | `CLIMB_SLOTS` | 2 | Number of climb profiles (P1/P2) |
 | `CLIMB_START_GRAD` | 1.5 | Gradient % (unused now — GPS-only auto-start) |
 | `CLIMB_END_GRAD` | 0.5 | Gradient % (unused now — no barometric end) |
-| `CLIMB_TAP_MS` | 4000 | Max gap between consecutive START/STOP presses |
-| `CLIMB_SLOT_WAIT_MS` | 2000 | Wait after 4 taps for P2 switch |
+| `CLIMB_TAP_MS` | 4000 | Max gap between CONSECUTIVE presses (sequence resets on longer gap) |
+| `CLIMB_SLOT_WAIT_MS` | 2000 | Commit P1 if no press for this long after 4 taps (deadline slides per press) |
 | `CLIMB_END_GUARD_MS` | 30000 | Ignore GPS auto-end for this long after start |
-| `ALT_AVG_N` | 10 | Moving-average window for GPS altitude |
+| `ALT_EMA_ALPHA` | 0.20 | EMA coefficient for barometric altitude smoothing |
 | `AER_K` / `ANE_K` | 0.001 / 0.0015 | TE calibration factors |
 
 ## Key files
@@ -134,8 +175,10 @@ Computed from HR via Bannister TRIMP model (API 3.3.0 doesn't expose
 
 ## Limitations
 
-- **No barometer** on FR245 — altitude is GPS-derived, noisy. Moving average helps
-  but small climbs (<3m) may be invisible. Best results on climbs >50m.
+- **Barometric altitude** on FR245 is firmware-filtered; the EMA on top damps
+  the remaining jitter. Very small bumps (<2-3 m) are below the noise floor.
 - **LAP button** remapped to switch watch face on user's setup — cannot be used;
   START/STOP pause sequence is the only input.
-- `Application.getProperty/setProperty` deprecated but functional (API 3.3.0).
+- Persistent storage uses `Application.Storage` (API 2.4+); on `StorageFull`
+  the write is skipped silently (try/catch) and data lives in memory for the
+  rest of the session.
