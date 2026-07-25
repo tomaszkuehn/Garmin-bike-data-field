@@ -802,6 +802,7 @@ class BikeDataField extends WatchUi.DataField {
                 if (mPauseN == 0 || nowMs - mPauseT[mPauseN - 1] > CLIMB_TAP_MS) {
                     mPauseT[0] = nowMs;
                     mPauseN = 1;
+                    mWaitSlotMs = 0;   // long gap abandons any pending P1 commit
                 } else if (mPauseN < 6) {
                     mPauseT[mPauseN] = nowMs;
                     mPauseN = mPauseN + 1;
@@ -976,13 +977,25 @@ class BikeDataField extends WatchUi.DataField {
             }
         }
 
-        dc.setColor(beaten[0] ? Graphics.COLOR_GREEN : Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        // Slot label color: YELLOW for the profile being initialized
+        // (P1 pending commit, mWaitSlotMs > 0) or registered/active
+        // (mClimbActive && mSlotArmed == s); GREEN if its CE beat the stored
+        // best; WHITE otherwise. Yellow takes priority as the live state.
+        var col0 = Graphics.COLOR_WHITE;
+        if (mWaitSlotMs > 0) { col0 = Graphics.COLOR_YELLOW; }
+        else if (mClimbActive && mSlotArmed == 0) { col0 = Graphics.COLOR_YELLOW; }
+        else if (beaten[0]) { col0 = Graphics.COLOR_GREEN; }
+        var col1 = Graphics.COLOR_WHITE;
+        if (mClimbActive && mSlotArmed == 1) { col1 = Graphics.COLOR_YELLOW; }
+        else if (beaten[1]) { col1 = Graphics.COLOR_GREEN; }
+
+        dc.setColor(col0, Graphics.COLOR_TRANSPARENT);
         dc.drawText(w / 4, h - medH - 22, Graphics.FONT_TINY,
                     "1: " + storedT[0], Graphics.TEXT_JUSTIFY_CENTER);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(w / 2, h - medH - 12, Graphics.FONT_MEDIUM,
                     centerT, Graphics.TEXT_JUSTIFY_CENTER);
-        dc.setColor(beaten[1] ? Graphics.COLOR_GREEN : Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.setColor(col1, Graphics.COLOR_TRANSPARENT);
         dc.drawText((3 * w) / 4, h - medH - 22, Graphics.FONT_TINY,
                     "2: " + storedT[1], Graphics.TEXT_JUSTIFY_CENTER);
         // GPS stability label — always visible, centered,
