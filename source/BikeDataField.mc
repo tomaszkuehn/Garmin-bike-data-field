@@ -946,19 +946,19 @@ class BikeDataField extends WatchUi.DataField {
                 var ar = "";
                 if (mSlotPrev[s] != null && mSlotCe[s] > mSlotPrev[s] + 0.05) { ar = "^"; }
                 else if (mSlotPrev[s] != null && mSlotCe[s] < mSlotPrev[s] - 0.05) { ar = "v"; }
-                storedT[s] = (mSlotCe[s] * 100.0).toFloat().format("%d") + ar;
+                storedT[s] = (mSlotCe[s] * 100.0).toFloat().format("%.1f") + ar;
                 if (mSlotStored[s] != null && mSlotCe[s] > mSlotStored[s].toFloat()) {
                     beaten[s] = true;
                 }
             } else if (mSlotStored[s] != null) {
-                storedT[s] = (mSlotStored[s] * 100.0).toFloat().format("%d") + "-";
+                storedT[s] = (mSlotStored[s] * 100.0).toFloat().format("%.1f");
             } else {
                 // Safety net: try Storage one more time before showing "--".
                 var sv = readNum("ce_slot_" + s.format("%d"));
                 if (sv != null) {
                     mSlotStored[s] = sv.toFloat();
                     mSlotPrev[s] = mSlotStored[s];
-                    storedT[s] = (mSlotStored[s] * 100.0).toFloat().format("%d") + "-";
+                    storedT[s] = (mSlotStored[s] * 100.0).toFloat().format("%.1f");
                 } else {
                     storedT[s] = "--";
                 }
@@ -972,7 +972,7 @@ class BikeDataField extends WatchUi.DataField {
                 var vam = mSlotAscent[a] / wMin;
                 var aHr = mSlotHrSum[a] / mSlotHrN[a].toFloat();
                 if (aHr > 0.0) {
-                    centerT = ((vam / aHr) * 100.0).toFloat().format("%d") + "~";
+                    centerT = ((vam / aHr) * 100.0).toFloat().format("%.1f") + "~";
                 }
             }
         }
@@ -993,11 +993,18 @@ class BikeDataField extends WatchUi.DataField {
         dc.drawText(w / 4, h - medH - 22, Graphics.FONT_TINY,
                     "1: " + storedT[0], Graphics.TEXT_JUSTIFY_CENTER);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(w / 2, h - medH - 12, Graphics.FONT_MEDIUM,
+        dc.drawText(w / 2, h - medH - 22, Graphics.FONT_MEDIUM,
                     centerT, Graphics.TEXT_JUSTIFY_CENTER);
         dc.setColor(col1, Graphics.COLOR_TRANSPARENT);
         dc.drawText((3 * w) / 4, h - medH - 22, Graphics.FONT_TINY,
                     "2: " + storedT[1], Graphics.TEXT_JUSTIFY_CENTER);
+
+        // ---- Wall clock, bottom-center, FONT_XTINY (req) ----
+        var mom = Time.now();
+        var ginfo = Time.Gregorian.info(mom, Time.FORMAT_SHORT);
+        var clkStr = (ginfo.hour as Number).format("%02d") + ":" + (ginfo.min as Number).format("%02d");
+        dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
+        dc.drawText(w / 2, h - 12, Graphics.FONT_XTINY, clkStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
         // GPS stability label — always visible, centered,
         // 10px + font-height above the HR readout's top edge. FONT_SMALL like
         // the activity timer.
