@@ -90,6 +90,12 @@ class BikeDataField extends WatchUi.DataField {
     var mClimbEndGuardMs as Number;    // ignore auto-end while < this after climb start
     var mLastClimbEndMs as Number;     // last climb-end timestamp (prevent instant auto-restart)
 
+    // Preallocated scratch buffers (avoid per-tick allocation -> heap fragmentation / crash).
+    var mPtsX as Array<Number or Null>;   // altitude graph X coords (GRAPH_BUCKETS)
+    var mPtsY as Array<Number or Null>;   // altitude graph Y coords (GRAPH_BUCKETS)
+    var mStoredT as Array<String>;        // CE storage text per slot
+    var mBeaten as Array<Boolean>;        // CE beaten flag per slot
+
     // Persistent storage helpers: use Application.Storage (API 2.4+).
     function storeNum(key as String, val as Object or Null) as Void {
         try { Application.Storage.setValue(key, val); } catch (e) {}
@@ -202,6 +208,15 @@ class BikeDataField extends WatchUi.DataField {
         mClimbEndSince = 0;
         mLastClimbMs = 0;
         mPrevTimer = 0;
+
+        mPtsX = new [GRAPH_BUCKETS];
+        mPtsY = new [GRAPH_BUCKETS];
+        for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
+            mPtsX[i] = 0;
+            mPtsY[i] = 0;
+        }
+        mStoredT = ["", ""];
+        mBeaten = [false, false];
     }
 
     // HR zone (1..5) from a given heart rate.
@@ -938,8 +953,8 @@ class BikeDataField extends WatchUi.DataField {
         var medH = Graphics.getFontHeight(Graphics.FONT_MEDIUM);
         var a = mSlotArmed;
 
-        var storedT = new [CLIMB_SLOTS];
-        var beaten = new [CLIMB_SLOTS];
+        var storedT = mStoredT;
+        var beaten = mBeaten;
         for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
             beaten[s] = mSlotBeaten[s];
             if (mSlotCe[s] != null) {
@@ -953,15 +968,7 @@ class BikeDataField extends WatchUi.DataField {
             } else if (mSlotStored[s] != null) {
                 storedT[s] = (mSlotStored[s] * 100.0).toFloat().format("%.1f");
             } else {
-                // Safety net: try Storage one more time before showing "--".
-                var sv = readNum("ce_slot_" + s.format("%d"));
-                if (sv != null) {
-                    mSlotStored[s] = sv.toFloat();
-                    mSlotPrev[s] = mSlotStored[s];
-                    storedT[s] = (mSlotStored[s] * 100.0).toFloat().format("%.1f");
-                } else {
-                    storedT[s] = "--";
-                }
+                storedT[s] = "--";
             }
         }
 
@@ -1099,7 +1106,6 @@ class BikeDataField extends WatchUi.DataField {
         if (haveAlt) {
             var altRange = altMax - altMin;
             if (altRange <= 0.0) { altRange = 1.0; }
-            var pts = new [GRAPH_BUCKETS];
             var nPts = 0;
             for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
                 var av = mShownAltBuckets[i];
@@ -1107,20 +1113,21 @@ class BikeDataField extends WatchUi.DataField {
                 var x = left + (i * barW) + (barW / 2);
                 var norm = (av - altMin) / altRange;
                 var y = top + gh - 1 - (norm * (gh - 2));
-                pts[nPts] = [x, y.toNumber()];
+                mPtsX[nPts] = x;
+                mPtsY[nPts] = y.toNumber();
                 nPts = nPts + 1;
             }
             if (nPts >= 2) {
                 // 4px-thick line: three orange pixels + black shadow below.
                 dc.setColor(Graphics.COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
                 for (var i = 0; i < nPts - 1; i = i + 1) {
-                    dc.drawLine(pts[i][0], pts[i][1] - 1, pts[i + 1][0], pts[i + 1][1] - 1);
-                    dc.drawLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1]);
-                    dc.drawLine(pts[i][0], pts[i][1] + 1, pts[i + 1][0], pts[i + 1][1] + 1);
+                    dc.drawLine(mPtsX[i], mPtsY[i] - 1, mPtsX[i + 1], mPtsY[i + 1] - 1);
+                    dc.drawLine(mPtsX[i], mPtsY[i], mPtsX[i + 1], mPtsY[i + 1]);
+                    dc.drawLine(mPtsX[i], mPtsY[i] + 1, mPtsX[i + 1], mPtsY[i + 1] + 1);
                 }
                 dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
                 for (var i = 0; i < nPts - 1; i = i + 1) {
-                    dc.drawLine(pts[i][0], pts[i][1] + 2, pts[i + 1][0], pts[i + 1][1] + 2);
+                    dc.drawLine(mPtsX[i], mPtsY[i] + 2, mPtsX[i + 1], mPtsY[i + 1] + 2);
                 }
             }
         }
