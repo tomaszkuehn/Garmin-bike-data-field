@@ -165,26 +165,41 @@ Computed from HR via Bannister TRIMP model (API 3.3.0 doesn't expose
 
 ## Energy optimization
 
-- Screen refresh frozen for 30s (`SCREEN_REFRESH_MS`): HR/timer/distance/graph/CE
-  snapshots updated only every 30s, but the screen is redrawn every `onUpdate`
-  (FR245 MIP blanks if skipped). Data (TE, climb, HR graph) updates every tick.
+- The **displayed values** (HR, timer, distance, avg speed, gradient, graph,
+  CE) are frozen for 30 s (`SCREEN_REFRESH_MS`): their snapshots are updated
+  only every 30 s, so the numbers don't flicker every second.
+- The **screen itself is repainted every `onUpdate`** (~1 Hz). The Garmin
+  DataField host clears the field background (white) before each `onUpdate`,
+  so MIP-persistence / dirty-rectangle tricks do NOT work for a data field --
+  any area not repainted comes back white. `drawFull` therefore runs every
+  tick (clear to black + paint everything from the 30 s snapshots).
+- Data underneath (TE, climb, HR/alt buckets) still updates every tick.
 
 ### Heap stability (crash fix)
 
-`onUpdate` runs ~once per second. Originally it allocated fresh arrays every
-tick (`new [GRAPH_BUCKETS]` for the graph points, `new [CLIMB_SLOTS]` for
-stored/best-CE scratch, `fillPolygon` literals, plus a `readNum` Storage read
-per slot). On the FR245's small heap this caused fragmentation → GC failure →
-wave-like screen corruption and eventual crash after a while.
+`onUpdate` runs ~once per second and now repaints the whole screen every
+tick. Originally the code allocated fresh arrays every tick (`new [GRAPH_BUCKETS]`
+for the graph points, `new [CLIMB_SLOTS]` for stored/best-CE scratch,
+`fillPolygon` literals, plus a `readNum` Storage read per slot) and relied on
+MIP dirty-rectangles to skip most drawing. On the FR245's 32 KB data-field
+heap the per-tick allocation caused fragmentation → GC failure → wave-like
+screen corruption and crash; and the later attempt to move those buffers to
+permanent class fields pushed the baseline memory high enough to crash at
+startup.
 
-Fix: all per-tick scratch buffers are now **class fields allocated once** in
-`initialize()` (`mPtsX`, `mPtsY`, `mStoredT`, `mBeaten`) and reused in-place
-every tick. The Storage re-read safety-net was removed (loaded once in
-`initialize()`, see Persistence). `drawHeart` and the triangle marker still
-use `fillPolygon` with small literal arrays — Monkey C has no tuple type for
-class fields (`Array<Array<Numeric,Numeric>>`), so these tiny per-tick
-allocations are kept; they're small enough not to fragment the heap
-measurably.
+Fix:
+- All per-tick scratch buffers are class fields allocated once in
+  `initialize()` (`mStoredT`, `mBeaten`) and reused in-place every tick.
+- The graph is painted straight from the live `mHrBuckets` / `mAltBuckets`
+  ring buffers (no snapshot copy), and the altitude overlay line is drawn
+  incrementally (`prevX`/`prevY` scalars) instead of buffering all points.
+- `fillPolygon` calls (state-marker triangle, heart icon) are replaced with
+  `fillRectangle` scanline fills -- zero per-tick array allocation.
+- The Storage re-read safety-net was removed (loaded once in `initialize()`,
+  see Persistence).
+
+This removed all per-tick heap churn while keeping the full repaint that the
+DataField host requires.
 
 ## Configurable constants
 

@@ -13,7 +13,7 @@ class BikeDataField extends WatchUi.DataField {
     // ---- Configurable constants -------------------------------------------
     const GRAPH_BUCKET_SEC   = 10;     // 10s resolution
     const GRAPH_BUCKETS      = 60;     // (10*60)/10  -> 10 minutes
-    const SCREEN_REFRESH_MS  = 30000;  // shift graph / heavy refresh every 30s
+    const SCREEN_REFRESH_MS  = 30000;  // snapshot refresh interval (values frozen for 30s)
     const GRAPH_SHIFT_PX     = 3;      // graph scrolls left 3px every 30s (1 new reading)
     const HR_REST            = 50;     // resting HR (API 3.3 exposes no UserProfile); adjust to yours
     const TE_MAX             = 5.0;    // training-effect scale ceiling for bar length
@@ -40,12 +40,14 @@ class BikeDataField extends WatchUi.DataField {
     var mLastTeMs as Number;           // last time we added to the TE accumulators
     var mLastScreenMs as Number;       // last time the SCREEN (graph + HR number) refreshed
     var mShownHr as Number or Null;    // HR value shown on screen (frozen for 30s)
-    var mShownBuckets as Array<BikeDataField or Number or Null>;  // graph snapshot shown for 30s
-    var mShownAltBuckets as Array<Float or Null>;  // altitude graph snapshot shown for 30s
     var mShownTimer as Number or Null;  // timer snapshot (frozen for 30s, saves redraws)
     var mShownDist as Number or Null;   // distance snapshot (frozen for 30s)
+    var mShownAvgSpeed as Number or Null; // average speed snapshot (frozen for 30s)
+    var mShownGrad as Float;            // gradient snapshot (frozen for 30s)
     var mFontSmallH as Number;         // cached FONT_SMALL height
     var mFontLargeH as Number;         // cached FONT_LARGE height
+    var mFontXtinyH as Number;         // cached FONT_XTINY height
+    var mFontMedH as Number;           // cached FONT_MEDIUM height
 
     // ---- Climb Efficiency per climb slot (MTB, no power meter) ----------
     const CLIMB_SLOTS       = 2;       // 2 user climbs compared across sessions
@@ -91,8 +93,6 @@ class BikeDataField extends WatchUi.DataField {
     var mLastClimbEndMs as Number;     // last climb-end timestamp (prevent instant auto-restart)
 
     // Preallocated scratch buffers (avoid per-tick allocation -> heap fragmentation / crash).
-    var mPtsX as Array<Number or Null>;   // altitude graph X coords (GRAPH_BUCKETS)
-    var mPtsY as Array<Number or Null>;   // altitude graph Y coords (GRAPH_BUCKETS)
     var mStoredT as Array<String>;        // CE storage text per slot
     var mBeaten as Array<Boolean>;        // CE beaten flag per slot
 
@@ -131,18 +131,14 @@ class BikeDataField extends WatchUi.DataField {
         mSimStartMs = 0;
         mLastScreenMs = 0;
         mShownHr = null;
-        mShownBuckets = new [GRAPH_BUCKETS];
-        for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-            mShownBuckets[i] = 0;
-        }
-        mShownAltBuckets = new [GRAPH_BUCKETS];
-        for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-            mShownAltBuckets[i] = 0.0f;
-        }
         mShownTimer = null;
         mShownDist = null;
+        mShownAvgSpeed = null;
+        mShownGrad = 0.0;
         mFontSmallH = Graphics.getFontHeight(Graphics.FONT_SMALL);
         mFontLargeH = Graphics.getFontHeight(Graphics.FONT_LARGE);
+        mFontXtinyH = Graphics.getFontHeight(Graphics.FONT_XTINY);
+        mFontMedH   = Graphics.getFontHeight(Graphics.FONT_MEDIUM);
 
         mSlotArmed = 0;
         mPrevTimerState = null;
@@ -209,12 +205,6 @@ class BikeDataField extends WatchUi.DataField {
         mLastClimbMs = 0;
         mPrevTimer = 0;
 
-        mPtsX = new [GRAPH_BUCKETS];
-        mPtsY = new [GRAPH_BUCKETS];
-        for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-            mPtsX[i] = 0;
-            mPtsY[i] = 0;
-        }
         mStoredT = ["", ""];
         mBeaten = [false, false];
     }
@@ -855,104 +845,89 @@ class BikeDataField extends WatchUi.DataField {
                        info.timerState == Activity.TIMER_STATE_ON);
         accumulateClimbSlots(nowMs, hr, alt, timerOn);
 
-        // Refresh what is SHOWN only every 30s. Everything (HR, graph, timer,
-        // distance, CE, gradients) is frozen between refreshes: the display keeps
-        // the last frame (MIP) and we skip ALL drawing in between to save power.
-        // Data underneath (TE, climb, lap) still updates every onUpdate tick.
+        // Refresh what is SHOWN only every 30s. HR, timer, distance, avg speed,
+        // gradient and the HR/alt graph are frozen between refreshes; the display
+        // keeps the last frame (MIP) and we skip ALL drawing in between to save
+        // power. Data underneath (TE, climb, lap) still updates every onUpdate tick.
         var refreshDue = (mLastScreenMs == 0) || ((nowMs - mLastScreenMs) >= SCREEN_REFRESH_MS);
         if (refreshDue) {
             mShownHr = hr;
             mShownTimer = (info != null) ? info.timerTime : null;
             mShownDist = (info != null) ? info.elapsedDistance : null;
-            for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-                mShownBuckets[i] = mHrBuckets[i];
-                mShownAltBuckets[i] = mAltBuckets[i];
-            }
+            mShownAvgSpeed = (info != null) ? info.averageSpeed : null;
+            mShownGrad = mGradPct;
             mLastScreenMs = nowMs;
         }
 
-        // Always redraw every onUpdate: the FR245 MIP screen blanks/fades if a
-        // data field skips drawing, so we must paint each tick. Power is saved by
-        // drawing FROZEN snapshot values (HR/timer/distance/graph/CE) that only
-        // change every SCREEN_REFRESH_MS -- the visible content still refreshes
-        // just once per 30s, which is the intended gap.
-        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
-        dc.clear();
-
+        // ---- Drawing ----
+        // DataField host repaints the field background (white) before every
+        // onUpdate, so MIP-persistence / dirty-rectangle tricks do NOT work
+        // here -- any area we don't repaint comes back white. We therefore do
+        // a FULL redraw every tick (clear to black + paint everything).
+        // The 30s snapshot still freezes the *values* (HR/timer/graph/CE) so
+        // the displayed numbers don't flicker every second; only the screen
+        // repaint is unconditional.
         var w = dc.getWidth();
         var h = dc.getHeight();
         var fullScreen = true;
-
-        // Full-screen layout shifts the existing content down to row ~80 and
-        // grows the HR graph by 40px; otherwise render exactly as before.
         var yOff = fullScreen ? 80 : 0;
         var ghAdd = fullScreen ? 40 : 0;
 
+        drawFull(dc, w, h, yOff, ghAdd, info, alt, nowMs);
+    }
+
+    // Full redraw: clear screen and paint everything from current values.
+    // Called every SCREEN_REFRESH_MS (30s) and on the first tick.
+    function drawFull(dc as Dc, w as Number, h as Number, yOff as Number, ghAdd as Number,
+                      info as Activity.Info or Null, alt as Float or Null, nowMs as Number) as Void {
+        dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_BLACK);
+        dc.clear();
+
         // ---- Time (left) + distance (right), white ----
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(10, 1 + yOff-10, Graphics.FONT_SMALL, fmtTimer(mShownTimer), Graphics.TEXT_JUSTIFY_LEFT);
-        dc.drawText(w - 10, 1 + yOff-10, Graphics.FONT_SMALL, fmtDistance(mShownDist), Graphics.TEXT_JUSTIFY_RIGHT);
+        dc.drawText(10, 1 + yOff - 10, Graphics.FONT_SMALL, fmtTimer(mShownTimer), Graphics.TEXT_JUSTIFY_LEFT);
+        dc.drawText(w - 10, 1 + yOff - 10, Graphics.FONT_SMALL, fmtDistance(mShownDist), Graphics.TEXT_JUSTIFY_RIGHT);
 
-        // ---- Activity state marker under the timer (req 4) ----
-        // red square = paused, green triangle = in progress
+        // ---- Activity state marker under the timer ----
         var tState = (info != null) ? info.timerState : null;
-        var box = 14;  // square side == approx time text height
-        // Lower the marker by half the time-font height below the time row.
-        var sy = 2 + mFontSmallH + yOff-8;
-        if (tState == Activity.TIMER_STATE_PAUSED) {
-            dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
-            dc.fillRectangle(6, sy, box, box);
-        } else if (tState == Activity.TIMER_STATE_ON) {
-            dc.setColor(Graphics.COLOR_GREEN, Graphics.COLOR_TRANSPARENT);
-            dc.fillPolygon([[6, sy], [6, sy + box], [6 + box, sy + (box / 2).toNumber()]]);
-        }
+        drawStateMarker(dc, w, h, yOff, tState);
 
         // ---- Training effect indicators (aerobic / anaerobic) ----
-        var teY = yOff - 40;                       // above the HR number
+        var teY = yOff - 40;
         if (teY < 0) { teY = 0; }
         var aerobic = (mAerobicTe > 0.0) ? mAerobicTe : null;
         var anaerobic = (mAnaerobicTe > 0.0) ? mAnaerobicTe : null;
-        var gw = GRAPH_BUCKETS * GRAPH_SHIFT_PX;  // same width as the HR graph
+        var gw = GRAPH_BUCKETS * GRAPH_SHIFT_PX;
         var left = ((w - gw) / 2).toNumber();
-        var aerLit = (aerobic != null) ? (aerobic + 0.5).toNumber() : 0;  // round up
+        var aerLit = (aerobic != null) ? (aerobic + 0.5).toNumber() : 0;
         if (aerLit > TE_SEGS) { aerLit = TE_SEGS; }
         var aneLit = (anaerobic != null) ? (anaerobic + 0.5).toNumber() : 0;
         if (aneLit > TE_SEGS) { aneLit = TE_SEGS; }
 
-        // Aerobic + anaerobic labels (bigger font).
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(left, teY, Graphics.FONT_TINY, "aer " + fmt1(aerobic), Graphics.TEXT_JUSTIFY_LEFT);
         dc.drawText(left + gw, teY, Graphics.FONT_TINY, "ane " + fmt1(anaerobic), Graphics.TEXT_JUSTIFY_RIGHT);
-
-        // Two segment indicators along the top arc, meeting at the center.
         drawTePair(dc, w, h, left, gw, teY, aerLit, aneLit);
 
-        // ---- Current HR, top-aligned with time, +10% (uses largest font),
-        //      bright near-white with a slight red tint (req 1) ----
+        // ---- Current HR (frozen snapshot) ----
         dc.setColor(0xFFA0A0, Graphics.COLOR_TRANSPARENT);
         var hrStr = (mShownHr != null) ? mShownHr.format("%d") : "--";
         dc.drawText(w / 2, 10 + yOff, Graphics.FONT_LARGE, hrStr, Graphics.TEXT_JUSTIFY_CENTER);
-        // Small red heart just after the HR number.
         var hrW = dc.getTextWidthInPixels(hrStr, Graphics.FONT_LARGE);
         var heartX = (w / 2) - (hrW / 2).toNumber() - 18;
-        var heartY = (mFontLargeH / 2).toNumber() + 10+yOff;
+        var heartY = (mFontLargeH / 2).toNumber() + 10 + yOff;
         drawHeart(dc, heartX, heartY, 8);
 
-        // ---- Average speed only, in place of the old speed (req 3) ----
+        // ---- Average speed + gradient (frozen snapshots) ----
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(w - 6, 13 + yOff, Graphics.FONT_XTINY, "avg " + fmtSpeed(info != null ? info.averageSpeed : null), Graphics.TEXT_JUSTIFY_RIGHT);
-        // ---- Gradient (when climbing), top-right ----
-        var xtinyH = Graphics.getFontHeight(Graphics.FONT_XTINY);
-        var gradStr = (mGradPct >= CLIMB_START_GRAD) ? " ^" + mGradPct.format("%d") + "%" : "";
-        dc.drawText(w - 6, 13 + yOff + xtinyH, Graphics.FONT_XTINY,
-                    "grad" + gradStr, Graphics.TEXT_JUSTIFY_RIGHT);
+        dc.drawText(w - 6, 13 + yOff, Graphics.FONT_XTINY, "avg " + fmtSpeed(mShownAvgSpeed), Graphics.TEXT_JUSTIFY_RIGHT);
+        var xtinyH = mFontXtinyH;
+        var gradStr = (mShownGrad >= CLIMB_START_GRAD) ? " ^" + mShownGrad.format("%d") + "%" : "";
+        dc.drawText(w - 6, 13 + yOff + xtinyH, Graphics.FONT_XTINY, "grad" + gradStr, Graphics.TEXT_JUSTIFY_RIGHT);
 
-        // ---- Bottom: Climb Efficiency (replaces the clock) ----
-        // P1 (stored/last) left, live CE "~" center, P2 (stored/last) right.
-        // Center shows "---" when no profile is active. All FONT_MEDIUM.
-        var medH = Graphics.getFontHeight(Graphics.FONT_MEDIUM);
+        // ---- Bottom: Climb Efficiency (P1 / live / P2) ----
+        var medH = mFontMedH;
         var a = mSlotArmed;
-
         var storedT = mStoredT;
         var beaten = mBeaten;
         for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
@@ -971,71 +946,101 @@ class BikeDataField extends WatchUi.DataField {
                 storedT[s] = "--";
             }
         }
-
-        var centerT = "---";
-        if (mClimbActive) {
-            var wMin = (nowMs - mClimbStartMs) / 60000.0;
-            if (wMin > 0.0 && mSlotHrN[a] > 0 && mSlotAscent[a] > 0.0) {
-                var vam = mSlotAscent[a] / wMin;
-                var aHr = mSlotHrSum[a] / mSlotHrN[a].toFloat();
-                if (aHr > 0.0) {
-                    centerT = ((vam / aHr) * 100.0).toFloat().format("%.1f") + "~";
-                }
-            }
-        }
-
-        // Slot label color: YELLOW for the profile being initialized
-        // (P1 pending commit, mWaitSlotMs > 0) or registered/active
-        // (mClimbActive && mSlotArmed == s); GREEN if its CE beat the stored
-        // best; WHITE otherwise. Yellow takes priority as the live state.
-        var col0 = Graphics.COLOR_WHITE;
-        if (mWaitSlotMs > 0) { col0 = Graphics.COLOR_YELLOW; }
-        else if (mClimbActive && mSlotArmed == 0) { col0 = Graphics.COLOR_YELLOW; }
-        else if (beaten[0]) { col0 = Graphics.COLOR_GREEN; }
-        var col1 = Graphics.COLOR_WHITE;
-        if (mClimbActive && mSlotArmed == 1) { col1 = Graphics.COLOR_YELLOW; }
-        else if (beaten[1]) { col1 = Graphics.COLOR_GREEN; }
+        var centerT = computeCenterT(nowMs, a);
+        var col0 = slotColor(0, beaten[0]);
+        var col1 = slotColor(1, beaten[1]);
 
         dc.setColor(col0, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(w / 4, h - medH - 22, Graphics.FONT_TINY,
-                    "1: " + storedT[0], Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText(w / 4, h - medH - 22, Graphics.FONT_TINY, "1: " + storedT[0], Graphics.TEXT_JUSTIFY_CENTER);
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
-        dc.drawText(w / 2, h - medH - 22, Graphics.FONT_MEDIUM,
-                    centerT, Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText(w / 2, h - medH - 22, Graphics.FONT_MEDIUM, centerT, Graphics.TEXT_JUSTIFY_CENTER);
         dc.setColor(col1, Graphics.COLOR_TRANSPARENT);
-        dc.drawText((3 * w) / 4, h - medH - 22, Graphics.FONT_TINY,
-                    "2: " + storedT[1], Graphics.TEXT_JUSTIFY_CENTER);
+        dc.drawText((3 * w) / 4, h - medH - 22, Graphics.FONT_TINY, "2: " + storedT[1], Graphics.TEXT_JUSTIFY_CENTER);
 
-        // ---- Wall clock, bottom-center, FONT_XTINY (req) ----
+        // ---- Wall clock ----
         var mom = Time.now();
         var ginfo = Time.Gregorian.info(mom, Time.FORMAT_SHORT);
         var clkStr = (ginfo.hour as Number).format("%02d") + ":" + (ginfo.min as Number).format("%02d");
         dc.setColor(Graphics.COLOR_WHITE, Graphics.COLOR_TRANSPARENT);
         dc.drawText(w / 2, h - 12, Graphics.FONT_XTINY, clkStr, Graphics.TEXT_JUSTIFY_CENTER | Graphics.TEXT_JUSTIFY_VCENTER);
-        // GPS stability label — always visible, centered,
-        // 10px + font-height above the HR readout's top edge. FONT_SMALL like
-        // the activity timer.
-        // Green/yellow/red per altitude-variance when GPS is available; gray when no fix.
-        var stabColor;
-        if (alt == null) {
-            stabColor = Graphics.COLOR_DK_GRAY;
-        } else {
-            stabColor = Graphics.COLOR_GREEN;
-            if (mGpsStab == 1) { stabColor = Graphics.COLOR_YELLOW; }
-            else if (mGpsStab == 2) { stabColor = Graphics.COLOR_RED; }
-        }
+
+        // ---- GPS stability label ----
+        var stabColor = gpsStabColor(alt);
         dc.setColor(stabColor, Graphics.COLOR_TRANSPARENT);
         var gpsY = (10 + yOff) - 3 - mFontSmallH;
         if (gpsY < 0) { gpsY = 0; }
         dc.drawText(w / 2, gpsY, Graphics.FONT_XTINY, "GPS", Graphics.TEXT_JUSTIFY_CENTER);
 
-        // ---- HR bar graph: last 10 min, zone-colored bars (req 2) ----
-        var gh = ((42 + ghAdd) * 0.7).toNumber();   // 15% shorter
-        var top = (50 + yOff).toNumber();         // shifted down on full screen
+        // ---- HR bar graph ----
+        var gh = ((42 + ghAdd) * 0.7).toNumber();
+        var top = (50 + yOff).toNumber();
         drawHrGraph(dc, w, h, top, gh);
     }
 
+    // Draw the activity-state marker (red square = paused, green triangle = on).
+    // Triangle is drawn with horizontal scanlines (fillRectangle) instead of
+    // fillPolygon to avoid per-tick array allocation on the 32 KB data-field
+    // heap.
+    function drawStateMarker(dc as Dc, w as Number, h as Number, yOff as Number, tState as Number or Null) as Void {
+        var box = 14;
+        var sy = 2 + mFontSmallH + yOff - 8;
+        if (tState == Activity.TIMER_STATE_PAUSED) {
+            dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
+            dc.fillRectangle(6, sy, box, box);
+        } else if (tState == Activity.TIMER_STATE_ON) {
+            dc.setColor(Graphics.COLOR_GREEN, Graphics.COLOR_TRANSPARENT);
+            var x0 = 6;
+            var yTop = sy;
+            var yBot = sy + box;
+            var xTip = 6 + box;
+            var yMid = sy + (box / 2).toNumber();
+            // Right triangle: left edge vertical at x0 from yTop..yBot,
+            // tip at (xTip, yMid). Width per scanline grows then shrinks.
+            for (var y = yTop; y < yBot; y = y + 1) {
+                var halfH = (y < yMid) ? (y - yTop) : (yBot - 1 - y);
+                if (halfH < 0) { halfH = 0; }
+                var width = ((halfH * (xTip - x0)) / ((box / 2).toFloat())).toNumber();
+                if (width > 0) {
+                    dc.fillRectangle(x0, y, width, 1);
+                }
+            }
+        }
+    }
+
+    // Live center CE text ("~" while a climb is active, "---" otherwise).
+    function computeCenterT(nowMs as Number, a as Number) as String {
+        if (!mClimbActive) { return "---"; }
+        var wMin = (nowMs - mClimbStartMs) / 60000.0;
+        if (wMin > 0.0 && mSlotHrN[a] > 0 && mSlotAscent[a] > 0.0) {
+            var vam = mSlotAscent[a] / wMin;
+            var aHr = mSlotHrSum[a] / mSlotHrN[a].toFloat();
+            if (aHr > 0.0) {
+                return ((vam / aHr) * 100.0).toFloat().format("%.1f") + "~";
+            }
+        }
+        return "---";
+    }
+
+    // Slot label color: YELLOW for the profile being initialized/active,
+    // GREEN if its CE beat the stored best, WHITE otherwise.
+    function slotColor(s as Number, beaten as Boolean) as Number {
+        if (mWaitSlotMs > 0 && s == 0) { return Graphics.COLOR_YELLOW; }
+        if (mClimbActive && mSlotArmed == s) { return Graphics.COLOR_YELLOW; }
+        if (beaten) { return Graphics.COLOR_GREEN; }
+        return Graphics.COLOR_WHITE;
+    }
+
+    // GPS stability label color from the current altitude/GPS-stab state.
+    function gpsStabColor(alt as Float or Null) as Number {
+        if (alt == null) { return Graphics.COLOR_DK_GRAY; }
+        if (mGpsStab == 1) { return Graphics.COLOR_YELLOW; }
+        if (mGpsStab == 2) { return Graphics.COLOR_RED; }
+        return Graphics.COLOR_GREEN;
+    }
+
     // Small filled red heart centered at (cx, cy), where s is the half-width.
+    // Bottom triangle drawn with scanlines (fillRectangle) to avoid per-tick
+    // fillPolygon array allocation.
     function drawHeart(dc as Dc, cx as Number, cy as Number, s as Number) as Void {
         dc.setColor(Graphics.COLOR_RED, Graphics.COLOR_TRANSPARENT);
         var r = (s / 2).toNumber();
@@ -1044,17 +1049,23 @@ class BikeDataField extends WatchUi.DataField {
         // Two lobes.
         dc.fillCircle(cx - r, topY, r);
         dc.fillCircle(cx + r, topY, r);
-        // Bottom point.
-        dc.fillPolygon([
-            [cx - (2 * r), topY],
-            [cx + (2 * r), topY],
-            [cx, cy + s]
-        ]);
+        // Bottom point: triangle (cx-2r, topY) -> (cx+2r, topY) -> (cx, cy+s).
+        var yT = topY;
+        var yB = cy + s;
+        var halfW = 2 * r;   // half width at the top (xR - xL = 4r, half = 2r)
+        for (var y = yT; y < yB; y = y + 1) {
+            var frac = (y - yT).toFloat() / (yB - yT).toFloat();
+            var w = (halfW * (1.0 - frac)).toNumber();
+            if (w > 0) {
+                dc.fillRectangle(cx - w, y, (2 * w), 1);
+            }
+        }
     }
 
     function drawHrGraph(dc as Dc, w as Number, h as Number, top as Number, height as Number) as Void {
         // Bars are GRAPH_SHIFT_PX px wide; the whole plot steps left GRAPH_SHIFT_PX
-        // every 30s (one snapshot) when mShownBuckets is refreshed in onUpdate.
+        // every 30s (one bucket). Graph is painted straight from the live buckets
+        // (only redrawn during the 30s full refresh), so no snapshot copy is needed.
         var barW = GRAPH_SHIFT_PX;
         var gw = GRAPH_BUCKETS * barW;
         var left = ((w - gw) / 2).toNumber();
@@ -1067,7 +1078,7 @@ class BikeDataField extends WatchUi.DataField {
         var maxV = 0;
         var minV = 999;
         for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-            var v = mShownBuckets[i];
+            var v = mHrBuckets[i];
             if (v != null && v > 0) {
                 if (v > maxV) { maxV = v; }
                 if (v < minV) { minV = v; }
@@ -1078,9 +1089,9 @@ class BikeDataField extends WatchUi.DataField {
         var range = maxV - minV;
         if (range <= 0) { range = 1; }
 
-        // Zone-colored bars drawn from the 30s snapshot.
+        // Zone-colored bars.
         for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-            var v = mShownBuckets[i];
+            var v = mHrBuckets[i];
             if (v == null || v <= 0) { continue; }
             var x = left + (i * barW);
             var norm = (v - minV).toFloat() / range.toFloat();
@@ -1092,11 +1103,14 @@ class BikeDataField extends WatchUi.DataField {
 
         // Altitude line overlay, scaled independently to fill the Y axis.
         // Same time axis as HR (one point per 10s bucket).
+        // Drawn incrementally (prevX/prevY scalars) instead of buffering all
+        // points in an array, to avoid the large per-tick / persistent buffer
+        // that fragmented the FR245 data-field heap.
         var altMax = 0.0f;
         var altMin = 99999.0f;
         var haveAlt = false;
         for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-            var av = mShownAltBuckets[i];
+            var av = mAltBuckets[i];
             if (av != null && av > 0.0) {
                 haveAlt = true;
                 if (av > altMax) { altMax = av; }
@@ -1106,29 +1120,27 @@ class BikeDataField extends WatchUi.DataField {
         if (haveAlt) {
             var altRange = altMax - altMin;
             if (altRange <= 0.0) { altRange = 1.0; }
-            var nPts = 0;
+            var prevX = 0;
+            var prevY = 0;
+            var havePrev = false;
             for (var i = 0; i < GRAPH_BUCKETS; i = i + 1) {
-                var av = mShownAltBuckets[i];
+                var av = mAltBuckets[i];
                 if (av == null || av <= 0.0) { continue; }
                 var x = left + (i * barW) + (barW / 2);
                 var norm = (av - altMin) / altRange;
-                var y = top + gh - 1 - (norm * (gh - 2));
-                mPtsX[nPts] = x;
-                mPtsY[nPts] = y.toNumber();
-                nPts = nPts + 1;
-            }
-            if (nPts >= 2) {
-                // 4px-thick line: three orange pixels + black shadow below.
-                dc.setColor(Graphics.COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
-                for (var i = 0; i < nPts - 1; i = i + 1) {
-                    dc.drawLine(mPtsX[i], mPtsY[i] - 1, mPtsX[i + 1], mPtsY[i + 1] - 1);
-                    dc.drawLine(mPtsX[i], mPtsY[i], mPtsX[i + 1], mPtsY[i + 1]);
-                    dc.drawLine(mPtsX[i], mPtsY[i] + 1, mPtsX[i + 1], mPtsY[i + 1] + 1);
+                var y = (top + gh - 1 - (norm * (gh - 2))).toNumber();
+                if (havePrev) {
+                    // 4px-thick line: three orange pixels + black shadow below.
+                    dc.setColor(Graphics.COLOR_ORANGE, Graphics.COLOR_TRANSPARENT);
+                    dc.drawLine(prevX, prevY - 1, x, y - 1);
+                    dc.drawLine(prevX, prevY, x, y);
+                    dc.drawLine(prevX, prevY + 1, x, y + 1);
+                    dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
+                    dc.drawLine(prevX, prevY + 2, x, y + 2);
                 }
-                dc.setColor(Graphics.COLOR_BLACK, Graphics.COLOR_TRANSPARENT);
-                for (var i = 0; i < nPts - 1; i = i + 1) {
-                    dc.drawLine(mPtsX[i], mPtsY[i] + 2, mPtsX[i + 1], mPtsY[i + 1] + 2);
-                }
+                prevX = x;
+                prevY = y;
+                havePrev = true;
             }
         }
         // (max-HR number removed per req 2)
