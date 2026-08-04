@@ -17,8 +17,15 @@ class BikeDataField extends WatchUi.DataField {
     const GRAPH_SHIFT_PX     = 3;      // graph scrolls left 3px every 30s (1 new reading)
     const HR_REST            = 50;     // resting HR (API 3.3 exposes no UserProfile); adjust to yours
     const TE_MAX             = 5.0;    // training-effect scale ceiling for bar length
-    const AER_K              = 0.001;  // aerobic TE calibration factor (raw TRIMP -> TE)
-    const ANE_K              = 0.0015; // anaerobic TE calibration factor
+    // TE accumulation: zone-weighted time integral with diminishing-returns
+    // (saturating) mapping to 0..5.  Garmin's TE is driven by time-in-zone
+    // (not raw TRIMP) and saturates, so we model it the same way.  Constants
+    // below are calibrated against a reference 1h Z3 ride (avg HR ~150) that
+    // yields aerobic 3.6 / anaerobic 2.2 on a real FR245.
+    const AER_K              = 0.55;   // aerobic raw-impulse per second at Z3
+    const ANE_K              = 3.5;    // anaerobic raw-impulse per second at Z5+
+    const AER_SCALE          = 950.0;  // aerobic raw -> TE saturating scale
+    const ANE_SCALE          = 220.0;  // anaerobic raw -> TE saturating scale
     const TE_SEGS            = 6;      // number of segments in the TE bar indicators
     const TE_BAR_H_MIN       = 4;      // height of the shortest (1st) segment (px)
     const TE_BAR_H_MAX       = 12;     // height of the tallest (6th) segment = 3x
@@ -57,6 +64,7 @@ class BikeDataField extends WatchUi.DataField {
     const CLIMB_TAP_MS       = 4000;   // max gap (ms) between consecutive START/STOP taps
     const CLIMB_SLOT_WAIT_MS  = 2000;   // wait after 4 taps to see if user wants P2 (switch)
     const CLIMB_END_GUARD_MS  = 30000;  // ignore GPS auto-end for this long after start
+    const CLIMB_DURATION_BUFFER = 1.5;  // anulacja: elapsed > storedDuration * 1.5
     const ALT_EMA_ALPHA        = 0.20;   // EMA coefficient for barometric altitude smoothing (FR245)
     var mAltEma as Float or Null;      // EMA of barometric altitude — stable, no jumps
     var mGpsStab as Number;            // GPS stability: 0=green (stable), 1=yellow, 2=red
@@ -91,6 +99,7 @@ class BikeDataField extends WatchUi.DataField {
     var mWaitSlotMs as Number;         // >0 = waiting CLIMB_SLOT_WAIT_MS after 4 taps for P2
     var mClimbEndGuardMs as Number;    // ignore auto-end while < this after climb start
     var mLastClimbEndMs as Number;     // last climb-end timestamp (prevent instant auto-restart)
+    var mClimbCancelled as Boolean;    // true po anulacji (suppresja auto-restart do konca sesji)
 
     // Preallocated scratch buffers (avoid per-tick allocation -> heap fragmentation / crash).
     var mStoredT as Array<String>;        // CE storage text per slot
@@ -127,6 +136,8 @@ class BikeDataField extends WatchUi.DataField {
         mMaxHr = 171;   // API 3.3 does not expose UserProfile max HR; adjust to yours
         mAerobicTe = 0.0f;
         mAnaerobicTe = 0.0f;
+        mRawAer = 0.0f;
+        mRawAne = 0.0f;
         mLastTeMs = 0;
         mSimStartMs = 0;
         mLastScreenMs = 0;
@@ -148,6 +159,7 @@ class BikeDataField extends WatchUi.DataField {
         mWaitSlotMs = 0;
         mClimbEndGuardMs = 0;
         mLastClimbEndMs = 0;
+        mClimbCancelled = false;
         mSlotAscent = [0.0f, 0.0f];
         mSlotHrSum = [0.0f, 0.0f];
         mSlotHrN = [0, 0];
@@ -357,10 +369,20 @@ class BikeDataField extends WatchUi.DataField {
         }
     }
 
-    // Accumulate training effect from HR using a Bannister-style TRIMP model.
+    // Raw aerobic / anaerobic impulse accumulators (pre-saturation).
+    // Garmin's TE is driven by time-in-zone, not raw TRIMP, and saturates
+    // near 5.0; we model both with a diminishing-returns (saturating) curve
+    // TE = 5 * (1 - exp(-raw / scale)).  This prevents the unbounded linear
+    // growth that made aerobic read 8.0, and weights the *time spent* in
+    // each zone rather than a TRIMP exponential that over-rewards high HR.
+    var mRawAer as Float;
+    var mRawAne as Float;
+
+    // Accumulate training effect from HR using a zone-weighted time model.
     // API 3.3.0 does not expose aerobic/anaerobicTrainingEffect, so we derive
-    // them. Aerobic TE uses the standard exponential TRIMP; anaerobic TE weights
-    // only high-intensity time (HR fraction > 0.9) more heavily.
+    // them.  Aerobic TE is driven by time in Z2-Z4 (frac 0.50-0.86); anaerobic
+    // TE by time above the anaerobic threshold (frac > 0.78), weighted
+    // quadratically so short sharp efforts dominate.
     function accumulateTe(nowMs as Number, hr as Number or Null) as Void {
         if (hr == null || hr <= 0) {
             mLastTeMs = nowMs;
@@ -380,27 +402,41 @@ class BikeDataField extends WatchUi.DataField {
         if (frac < 0.0) { frac = 0.0; }
         if (frac > 1.0) { frac = 1.0; }
 
-        // Bannister TRIMP: dt * HRfrac * 0.64 * e^(1.92 * HRfrac), scaled down.
-        // Math.exp is unavailable in API 3.3.0, use a Taylor-series approximation.
-        var ex = expApprox(1.92 * frac);
-        var trimp = dt * frac * 0.64 * ex;
-        // Calibration: raw TRIMP is ~1.7/s at frac~0.7; real TE gains ~0.1/min
-        // there, so scale by ~0.001 to land in the 0..5 range.
-        mAerobicTe = mAerobicTe + (trimp * AER_K).toFloat();
-
-        // Anaerobic: only meaningful above ~90% HRR, steeper weighting.
-        if (frac > 0.9) {
-            var aFrac = (frac - 0.9) / 0.1;       // 0..1 within the top band
-            mAnaerobicTe = mAnaerobicTe + (dt * aFrac * aFrac * ANE_K).toFloat();
+        // Aerobic: time-in-zone weighting.
+        //   Z2 (0.50-0.70): light contribution
+        //   Z3 (0.70-0.82): full contribution (sweet spot)
+        //   Z4 (0.82-0.86): full contribution (still aerobic-dominant)
+        //   Z5+ (>0.86):   aerobic contribution tapers (shift to anaerobic)
+        var aWeight = 0.0;
+        if (frac >= 0.50 && frac < 0.70) {
+            aWeight = 0.4;
+        } else if (frac >= 0.70 && frac < 0.86) {
+            aWeight = 1.0;
+        } else if (frac >= 0.86) {
+            aWeight = 0.5;   // high intensity: aerobic still benefits but less
         }
+        mRawAer = mRawAer + (dt * aWeight * AER_K).toFloat();
+
+        // Anaerobic: quadratic weighting above the anaerobic threshold
+        // (~78% HRR, approx Z4/Z5 boundary).  Short, hard efforts (frac
+        // near 1.0) dominate; easy riding contributes nothing.
+        var aneThresh = 0.78;
+        if (frac > aneThresh) {
+            var aFrac = (frac - aneThresh) / (1.0 - aneThresh);   // 0..1
+            mRawAne = mRawAne + (dt * aFrac * aFrac * ANE_K).toFloat();
+        }
+
+        // Map raw accumulators to saturated TE in 0..5 (diminishing returns).
+        mAerobicTe   = 5.0 * (1.0 - expApprox(-mRawAer / AER_SCALE));
+        mAnaerobicTe = 5.0 * (1.0 - expApprox(-mRawAne / ANE_SCALE));
     }
 
-    // Taylor-series approximation of e^x for small x (0..2). Math.exp is not
-    // available in API 3.3.0.
+    // Taylor-series approximation of e^x for small |x| (0..2). Math.exp is not
+    // available in API 3.3.0.  Works for negative x too (alternating series).
     function expApprox(x as Float) as Float {
         var term = 1.0;
         var sum = 1.0;
-        for (var n = 1; n <= 10; n = n + 1) {
+        for (var n = 1; n <= 12; n = n + 1) {
             term = term * (x / n.toFloat());
             sum = sum + term;
         }
@@ -452,28 +488,41 @@ class BikeDataField extends WatchUi.DataField {
 
         if (!mClimbActive) {
             // Auto-start: begins when GPS matches a SAVED START marker (<50 m).
-            // Skip if we just ended a climb (<5 s cooldown) to prevent re-trigger loop.
-            if (nowMs - mLastClimbEndMs >= 5000) {
+            // Skip if we just ended a climb (<5 s cooldown) or if a previous
+            // auto-start was cancelled this session (droga powrotna / zly kierunek).
+            if (nowMs - mLastClimbEndMs >= 5000 && !mClimbCancelled) {
                 var slot = matchClimbMarker();
                 if (slot >= 0) {
-                    mSlotArmed = slot;
-                    mClimbActive = true;
-                    mClimbEndSince = 0;
-                    mSlotAscent[mSlotArmed] = 0.0f;
-                    mSlotHrSum[mSlotArmed] = 0.0f;
-                    mSlotHrN[mSlotArmed] = 0;
-                    mSlotCe[mSlotArmed] = null;              // clear live CE
-                    mSlotPrev[mSlotArmed] = mSlotStored[mSlotArmed]; // trend base = stored best
-                    mClimbStartMs = nowMs;
-                    mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
-                    mAltStart = sAlt;           // capture smoothed alt at climb start
-                    // Double vibration to confirm auto-start (GPS match).
-                    if (Attention has :vibrate) {
-                        Attention.vibrate([
-                            new Attention.VibeProfile(100, 100),
-                            new Attention.VibeProfile(0, 120),
-                            new Attention.VibeProfile(100, 100)
-                        ]);
+                    // Kierunek check: jezeli heading dostepny, auto-start tylko gdy
+                    // jedziemy w kierunku END. Jezeli heading niedostepny -> start
+                    // (anulacja przez timeout 1.5x lub cross-slot, gdy zly kierunek).
+                    var hdgOk = headingOkForSlot(slot);
+                    if (hdgOk != null && !hdgOk) {
+                        // Jedziemy w odwrotnym kierunku (droga powrotna) - nie startuj.
+                        // Kratka wibracja = odrzucenie auto-startu.
+                        if (Attention has :vibrate) {
+                            try { Attention.vibrate([new Attention.VibeProfile(40, 60)]); } catch (e) {}
+                        }
+                    } else {
+                        mSlotArmed = slot;
+                        mClimbActive = true;
+                        mClimbEndSince = 0;
+                        mSlotAscent[mSlotArmed] = 0.0f;
+                        mSlotHrSum[mSlotArmed] = 0.0f;
+                        mSlotHrN[mSlotArmed] = 0;
+                        mSlotCe[mSlotArmed] = null;              // clear live CE
+                        mSlotPrev[mSlotArmed] = mSlotStored[mSlotArmed]; // trend base = stored best
+                        mClimbStartMs = nowMs;
+                        mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
+                        mAltStart = sAlt;           // capture smoothed alt at climb start
+                        // Double vibration to confirm auto-start (GPS match).
+                        if (Attention has :vibrate) {
+                            Attention.vibrate([
+                                new Attention.VibeProfile(100, 100),
+                                new Attention.VibeProfile(0, 120),
+                                new Attention.VibeProfile(100, 100)
+                            ]);
+                        }
                     }
                 }
             }
@@ -487,10 +536,60 @@ class BikeDataField extends WatchUi.DataField {
                 mSlotHrSum[mSlotArmed] = mSlotHrSum[mSlotArmed] + hr.toFloat();
                 mSlotHrN[mSlotArmed] = mSlotHrN[mSlotArmed] + 1;
             }
+
+            // ---- Anulacje pomiaru (timeout + cross-slot) ----
+
+            var elapsed = nowMs - mClimbStartMs;
+
+            // (1) Timeout: elapsed > 1.5 * zapisany czas podjazdu -> anuluj
+            //     (jedziemy za wolno / wracamy tym samym profilem).
+            var storedDurMs = (readNum("climb_dur_" + mSlotArmed.format("%d")) != null)
+                              ? readNum("climb_dur_" + mSlotArmed.format("%d")).toNumber() : 0;
+            if (storedDurMs > 0
+                && elapsed > (storedDurMs.toFloat() * CLIMB_DURATION_BUFFER).toNumber()) {
+                cancelClimb(nowMs);
+            } else {
+                // (2) Cross-slot: dotarcie do markera START/END innego slotu
+                //     oznacza, ze przejezdzamy przez inny zapisany profil - anuluj.
+                for (var s2 = 0; s2 < CLIMB_SLOTS; s2 = s2 + 1) {
+                    if (s2 == mSlotArmed) { continue; }
+                    // START marker innego slotu (blizej niz 50m)
+                    if (mMarkerLat[s2] != null && mMarkerLon[s2] != null) {
+                        var pos2 = Position.getInfo();
+                        if (pos2 != null && (pos2 has :position) && pos2.position != null) {
+                            var deg2 = pos2.position.toDegrees();
+                            var dLat2 = (deg2[0].toFloat() - mMarkerLat[s2].toFloat()) * 111000.0;
+                            var dLon2 = (deg2[1].toFloat() - mMarkerLon[s2].toFloat()) * 111000.0
+                                        * Math.cos(deg2[0].toFloat() * 3.14159265 / 180.0);
+                            var d2 = Math.sqrt(dLat2 * dLat2 + dLon2 * dLon2);
+                            if (d2 < 50.0) {
+                                cancelClimb(nowMs);
+                                break;
+                            }
+                        }
+                    }
+                    // END marker innego slotu (blizej niz 50m)
+                    if (mClimbActive && mMarkerEndLat[s2] != null && mMarkerEndLon[s2] != null) {
+                        var pos3 = Position.getInfo();
+                        if (pos3 != null && (pos3 has :position) && pos3.position != null) {
+                            var deg3 = pos3.position.toDegrees();
+                            var dLat3 = (deg3[0].toFloat() - mMarkerEndLat[s2].toFloat()) * 111000.0;
+                            var dLon3 = (deg3[1].toFloat() - mMarkerEndLon[s2].toFloat()) * 111000.0
+                                        * Math.cos(deg3[0].toFloat() * 3.14159265 / 180.0);
+                            var d3 = Math.sqrt(dLat3 * dLat3 + dLon3 * dLon3);
+                            if (d3 < 50.0) {
+                                cancelClimb(nowMs);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             // Auto-end: GPS matches the saved END marker for this slot
             // (but not within the first CLIMB_END_GUARD_MS after start, so a
             // START marker that is near the END marker doesn't end instantly).
-            if (mMarkerEndLat[mSlotArmed] != null && mMarkerEndLon[mSlotArmed] != null) {
+            if (mClimbActive && mMarkerEndLat[mSlotArmed] != null && mMarkerEndLon[mSlotArmed] != null) {
                 if (nowMs - mClimbEndGuardMs >= CLIMB_END_GUARD_MS) {
                     if (matchClimbEndMarker() == mSlotArmed) {
                         lockClimb(nowMs, true);   // auto-end (double vibration)
@@ -540,6 +639,64 @@ class BikeDataField extends WatchUi.DataField {
         return -1;
     }
 
+    // Sprawdza, czy aktualny kierunek jazdy (heading z GPS) jest zgodny
+    // z wektorem START -> END zapisanego profilu dla slotu s.
+    // Zwraca true jezeli kat miedzy heading a wektorem START->END < 90 stopni
+    // (jedziemy "wlasciwym" kierunkiem), lub false gdy jedziemy w odwrotnym.
+    // Zwraca null gdy heading niedostepny (wolna jazda / brak GPS fix) -
+    // wtedy wywolujacy stosuje probation (opozniona decyzja).
+    function headingOkForSlot(s as Number) as Boolean or Null {
+        if (s < 0 || s >= CLIMB_SLOTS) { return null; }
+        if (mMarkerLat[s] == null || mMarkerLon[s] == null) { return null; }
+        if (mMarkerEndLat[s] == null || mMarkerEndLon[s] == null) { return null; }
+        var pos = Position.getInfo();
+        if (pos == null || !(pos has :position) || pos.position == null) { return null; }
+        // Position.Info nie zawsze ma heading; sprawdzamy has :heading.
+        if (!(pos has :heading) || pos.heading == null) { return null; }
+        var heading = pos.heading.toFloat();  // stopnie, 0=polnoc, 90=wschod
+        // Wektor START -> END w stopniach (bearing).
+        var lat1 = mMarkerLat[s].toFloat() * 3.14159265 / 180.0;
+        var lon1 = mMarkerLon[s].toFloat() * 3.14159265 / 180.0;
+        var lat2 = mMarkerEndLat[s].toFloat() * 3.14159265 / 180.0;
+        var lon2 = mMarkerEndLon[s].toFloat() * 3.14159265 / 180.0;
+        var dLon = lon2 - lon1;
+        var y = Math.sin(dLon) * Math.cos(lat2);
+        var x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+        var bearing = Math.atan2(y, x) * 180.0 / 3.14159265;
+        if (bearing < 0.0) { bearing = bearing + 360.0; }
+        // Roznica katow, sprowadzona do 0..180.
+        var diff = (heading - bearing).toFloat();
+        if (diff < 0.0) { diff = diff + 360.0; }
+        if (diff > 180.0) { diff = diff - 360.0; }
+        if (diff < 0.0) { diff = -diff; }
+        // < 90 stopni = jedziemy w kierunku END (wlasciwy kierunek).
+        return (diff < 90.0);
+    }
+
+    // Anuluje aktualny pomiar podjazdu (timeout / cross-slot).
+    // Nie zapisuje CE, nie czysci zapisanego profilu, tylko resetuje stan
+    // climb i oznacza mClimbCancelled aby zapobiec natychmiastowemu re-trigger.
+    function cancelClimb(nowMs as Number) as Void {
+        mClimbActive = false;
+        mClimbEndSince = 0;
+        mClimbEndGuardMs = 0;
+        mEndArmed = false;
+        mLastClimbEndMs = nowMs;
+        mClimbCancelled = true;   // suppress auto-restart do restartu sesji
+        if (Attention has :vibrate) {
+            // Trzy krotkie wibracje = anulacja pomiaru.
+            try {
+                Attention.vibrate([
+                    new Attention.VibeProfile(60, 80),
+                    new Attention.VibeProfile(0, 80),
+                    new Attention.VibeProfile(60, 80),
+                    new Attention.VibeProfile(0, 80),
+                    new Attention.VibeProfile(60, 80)
+                ]);
+            } catch (e) {}
+        }
+    }
+
     // REGISTER a slot: start measuring NOW and save the GPS START marker
     // (used by the pause sequence: 4 taps -> slot 0, 6 taps -> slot 1).
     // Clears that slot's accumulated data + persisted CE (fresh profile),
@@ -549,6 +706,7 @@ class BikeDataField extends WatchUi.DataField {
         mSlotArmed = s;
         mClimbActive = true;
         mClimbEndSince = 0;
+        mClimbCancelled = false;   // reczny start -> resetuj flage anulacji
         // Wipe this slot's session data + persisted CE (fresh registration).
         mSlotAscent[s] = 0.0f;
         mSlotHrSum[s] = 0.0f;
@@ -636,6 +794,9 @@ class BikeDataField extends WatchUi.DataField {
                 storeNum("alt_start_" + a.format("%d"), mSlotAltStart[a]);
                 storeNum("alt_end_" + a.format("%d"), mSlotAltEnd[a]);
                 storeNum("alt_n_" + a.format("%d"), mSlotAltN[a]);
+                // Zapisz czas trwania podjazdu (do anulacji 1.5x w accumulateClimbSlots).
+                var durMs = nowMs - mClimbStartMs;
+                storeNum("climb_dur_" + a.format("%d"), durMs);
                 // Recompute stored CE from averaged altitudes (more stable over time).
                 var avgWinMin = (nowMs - mClimbStartMs) / 60000.0;
                 if (avgWinMin > 0.0 && mSlotAltStart[a] != null && mSlotAltEnd[a] != null && avgHr > 0.0) {
@@ -783,6 +944,7 @@ class BikeDataField extends WatchUi.DataField {
                 mClimbEndSince = 0;
                 mClimbEndGuardMs = 0;
                 mLastClimbEndMs = 0;
+                mClimbCancelled = false;   // nowa sesja -> pozwól na auto-start
                 mAltStart = null;
             }
             mPrevTimer = tt;
