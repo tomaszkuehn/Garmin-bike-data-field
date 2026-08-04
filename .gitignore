@@ -19,3 +19,13 @@ session-*.md
 .DS_Store
 Thumbs.db
 *.swp
+.opencode/memory/active-session.json
+.opencode/memory/session-history/
+.opencode/memory/artifacts/
+.opencode/memory/cache/
+.opencode/memory/index/
+.opencode/memory/plugin-errors.log
+.opencode/memory/project-facts.auto.md
+.opencode/memory/tui-trace.log
+node_modules/
+.opencode/node_modules/
