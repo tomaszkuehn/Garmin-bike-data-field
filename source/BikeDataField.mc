@@ -100,6 +100,8 @@ class BikeDataField extends WatchUi.DataField {
     var mClimbEndGuardMs as Number;    // ignore auto-end while < this after climb start
     var mLastClimbEndMs as Number;     // last climb-end timestamp (prevent instant auto-restart)
     var mClimbCancelled as Boolean;    // true po anulacji (suppresja auto-restart do konca sesji)
+    var mClimbDurMs as Number;         // cached stored climb duration (ms) for armed slot, 0 = none
+    var mCurPos as Position.Info or Null;  // Position.getInfo() cached ONCE per tick (avoid per-tick alloc)
 
     // Preallocated scratch buffers (avoid per-tick allocation -> heap fragmentation / crash).
     var mStoredT as Array<String>;        // CE storage text per slot
@@ -160,6 +162,8 @@ class BikeDataField extends WatchUi.DataField {
         mClimbEndGuardMs = 0;
         mLastClimbEndMs = 0;
         mClimbCancelled = false;
+        mClimbDurMs = 0;
+        mCurPos = null;
         mSlotAscent = [0.0f, 0.0f];
         mSlotHrSum = [0.0f, 0.0f];
         mSlotHrN = [0, 0];
@@ -468,6 +472,11 @@ class BikeDataField extends WatchUi.DataField {
     function accumulateClimbSlots(nowMs as Number, hr as Number or Null, alt as Float or Null, timerOn as Boolean) as Void {
         if (alt == null) { return; }
 
+        // Cache GPS position ONCE per tick (shared by auto-start, cross-slot,
+        // auto-end checks) instead of allocating a fresh Position.getInfo() per
+        // call -- per-tick allocation fragments the FR245 data-field heap.
+        mCurPos = Position.getInfo();
+
         // Smooth the barometric altitude (EMA) to cut jitter.
         var sAlt = pushAltAvg(alt.toFloat());
         mAltEma = sAlt;
@@ -515,6 +524,10 @@ class BikeDataField extends WatchUi.DataField {
                         mClimbStartMs = nowMs;
                         mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
                         mAltStart = sAlt;           // capture smoothed alt at climb start
+                        // Cache the stored climb duration for the 1.5x timeout check
+                        // (load ONCE here; never Storage-get per tick).
+                        var cdv = readNum("climb_dur_" + mSlotArmed.format("%d"));
+                        mClimbDurMs = (cdv != null) ? cdv.toNumber() : 0;
                         // Double vibration to confirm auto-start (GPS match).
                         if (Attention has :vibrate) {
                             Attention.vibrate([
@@ -543,10 +556,8 @@ class BikeDataField extends WatchUi.DataField {
 
             // (1) Timeout: elapsed > 1.5 * zapisany czas podjazdu -> anuluj
             //     (jedziemy za wolno / wracamy tym samym profilem).
-            var storedDurMs = (readNum("climb_dur_" + mSlotArmed.format("%d")) != null)
-                              ? readNum("climb_dur_" + mSlotArmed.format("%d")).toNumber() : 0;
-            if (storedDurMs > 0
-                && elapsed > (storedDurMs.toFloat() * CLIMB_DURATION_BUFFER).toNumber()) {
+            if (mClimbDurMs > 0
+                && elapsed > (mClimbDurMs.toFloat() * CLIMB_DURATION_BUFFER).toNumber()) {
                 cancelClimb(nowMs);
             } else {
                 // (2) Cross-slot: dotarcie do markera START/END innego slotu
@@ -554,33 +565,29 @@ class BikeDataField extends WatchUi.DataField {
                 for (var s2 = 0; s2 < CLIMB_SLOTS; s2 = s2 + 1) {
                     if (s2 == mSlotArmed) { continue; }
                     // START marker innego slotu (blizej niz 50m)
-                    if (mMarkerLat[s2] != null && mMarkerLon[s2] != null) {
-                        var pos2 = Position.getInfo();
-                        if (pos2 != null && (pos2 has :position) && pos2.position != null) {
-                            var deg2 = pos2.position.toDegrees();
-                            var dLat2 = (deg2[0].toFloat() - mMarkerLat[s2].toFloat()) * 111000.0;
-                            var dLon2 = (deg2[1].toFloat() - mMarkerLon[s2].toFloat()) * 111000.0
-                                        * Math.cos(deg2[0].toFloat() * 3.14159265 / 180.0);
-                            var d2 = Math.sqrt(dLat2 * dLat2 + dLon2 * dLon2);
-                            if (d2 < 50.0) {
-                                cancelClimb(nowMs);
-                                break;
-                            }
+                    if (mMarkerLat[s2] != null && mMarkerLon[s2] != null
+                        && mCurPos != null && (mCurPos has :position) && mCurPos.position != null) {
+                        var deg2 = mCurPos.position.toDegrees();
+                        var dLat2 = (deg2[0].toFloat() - mMarkerLat[s2].toFloat()) * 111000.0;
+                        var dLon2 = (deg2[1].toFloat() - mMarkerLon[s2].toFloat()) * 111000.0
+                                    * Math.cos(deg2[0].toFloat() * 3.14159265 / 180.0);
+                        var d2 = Math.sqrt(dLat2 * dLat2 + dLon2 * dLon2);
+                        if (d2 < 50.0) {
+                            cancelClimb(nowMs);
+                            break;
                         }
                     }
                     // END marker innego slotu (blizej niz 50m)
-                    if (mClimbActive && mMarkerEndLat[s2] != null && mMarkerEndLon[s2] != null) {
-                        var pos3 = Position.getInfo();
-                        if (pos3 != null && (pos3 has :position) && pos3.position != null) {
-                            var deg3 = pos3.position.toDegrees();
-                            var dLat3 = (deg3[0].toFloat() - mMarkerEndLat[s2].toFloat()) * 111000.0;
-                            var dLon3 = (deg3[1].toFloat() - mMarkerEndLon[s2].toFloat()) * 111000.0
-                                        * Math.cos(deg3[0].toFloat() * 3.14159265 / 180.0);
-                            var d3 = Math.sqrt(dLat3 * dLat3 + dLon3 * dLon3);
-                            if (d3 < 50.0) {
-                                cancelClimb(nowMs);
-                                break;
-                            }
+                    if (mClimbActive && mMarkerEndLat[s2] != null && mMarkerEndLon[s2] != null
+                        && mCurPos != null && (mCurPos has :position) && mCurPos.position != null) {
+                        var deg3 = mCurPos.position.toDegrees();
+                        var dLat3 = (deg3[0].toFloat() - mMarkerEndLat[s2].toFloat()) * 111000.0;
+                        var dLon3 = (deg3[1].toFloat() - mMarkerEndLon[s2].toFloat()) * 111000.0
+                                    * Math.cos(deg3[0].toFloat() * 3.14159265 / 180.0);
+                        var d3 = Math.sqrt(dLat3 * dLat3 + dLon3 * dLon3);
+                        if (d3 < 50.0) {
+                            cancelClimb(nowMs);
+                            break;
                         }
                     }
                 }
@@ -604,9 +611,8 @@ class BikeDataField extends WatchUi.DataField {
     // Find a persisted climb marker (GPS start) near the current position.
     // Returns the matching slot index, or -1 if none / GPS unavailable.
     function matchClimbMarker() as Number {
-        var pos = Position.getInfo();
-        if (pos == null || !(pos has :position) || pos.position == null) { return -1; }
-        var deg = pos.position.toDegrees();
+        if (mCurPos == null || !(mCurPos has :position) || mCurPos.position == null) { return -1; }
+        var deg = mCurPos.position.toDegrees();
         var lat = deg[0];
         var lon = deg[1];
         for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
@@ -623,9 +629,8 @@ class BikeDataField extends WatchUi.DataField {
     // Find a persisted climb-END marker near the current position.
     // Returns the matching slot index, or -1 if none / GPS unavailable.
     function matchClimbEndMarker() as Number {
-        var pos = Position.getInfo();
-        if (pos == null || !(pos has :position) || pos.position == null) { return -1; }
-        var deg = pos.position.toDegrees();
+        if (mCurPos == null || !(mCurPos has :position) || mCurPos.position == null) { return -1; }
+        var deg = mCurPos.position.toDegrees();
         var lat = deg[0];
         var lon = deg[1];
         for (var s = 0; s < CLIMB_SLOTS; s = s + 1) {
@@ -649,11 +654,10 @@ class BikeDataField extends WatchUi.DataField {
         if (s < 0 || s >= CLIMB_SLOTS) { return null; }
         if (mMarkerLat[s] == null || mMarkerLon[s] == null) { return null; }
         if (mMarkerEndLat[s] == null || mMarkerEndLon[s] == null) { return null; }
-        var pos = Position.getInfo();
-        if (pos == null || !(pos has :position) || pos.position == null) { return null; }
+        if (mCurPos == null || !(mCurPos has :position) || mCurPos.position == null) { return null; }
         // Position.Info nie zawsze ma heading; sprawdzamy has :heading.
-        if (!(pos has :heading) || pos.heading == null) { return null; }
-        var heading = pos.heading.toFloat();  // stopnie, 0=polnoc, 90=wschod
+        if (!(mCurPos has :heading) || mCurPos.heading == null) { return null; }
+        var heading = mCurPos.heading.toFloat();  // stopnie, 0=polnoc, 90=wschod
         // Wektor START -> END w stopniach (bearing).
         var lat1 = mMarkerLat[s].toFloat() * 3.14159265 / 180.0;
         var lon1 = mMarkerLon[s].toFloat() * 3.14159265 / 180.0;
@@ -718,6 +722,8 @@ class BikeDataField extends WatchUi.DataField {
         mClimbStartMs = nowMs;
         mClimbEndGuardMs = nowMs;   // ignore auto-end for the first 30s
         mAltStart = mAltEma;        // capture smoothed alt at climb start (may be null first)
+        var cdv2 = readNum("climb_dur_" + s.format("%d"));
+        mClimbDurMs = (cdv2 != null) ? cdv2.toNumber() : 0;
         // Save the GPS START marker (for auto-start on future rides).
         var pos = Position.getInfo();
         if (pos != null && (pos has :position) && pos.position != null) {
