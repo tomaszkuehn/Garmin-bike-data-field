@@ -23,9 +23,9 @@ class BikeDataField extends WatchUi.DataField {
     // below are calibrated against a reference 1h Z3 ride (avg HR ~150) that
     // yields aerobic 3.6 / anaerobic 2.2 on a real FR245.
     const AER_K              = 0.55;   // aerobic raw-impulse per second at Z3
-    const ANE_K              = 3.5;    // anaerobic raw-impulse per second at Z5+
+    const ANE_K              = 0.10;   // anaerobic raw-impulse per second (linear above 0.72 HRR)
     const AER_SCALE          = 950.0;  // aerobic raw -> TE saturating scale
-    const ANE_SCALE          = 220.0;  // anaerobic raw -> TE saturating scale
+    const ANE_SCALE          = 240.0;  // anaerobic raw -> TE saturating scale
     const TE_SEGS            = 6;      // number of segments in the TE bar indicators
     const TE_BAR_H_MIN       = 4;      // height of the shortest (1st) segment (px)
     const TE_BAR_H_MAX       = 12;     // height of the tallest (6th) segment = 3x
@@ -102,6 +102,9 @@ class BikeDataField extends WatchUi.DataField {
     var mClimbCancelled as Boolean;    // true po anulacji (suppresja auto-restart do konca sesji)
     var mClimbDurMs as Number;         // cached stored climb duration (ms) for armed slot, 0 = none
     var mCurPos as Position.Info or Null;  // Position.getInfo() cached ONCE per tick (avoid per-tick alloc)
+    var mLastPosDeg as Array<Float or Null>;  // [lat, lon] of last tick with a valid GPS fix (for bearing)
+    var mLastBearing as Float or Null;  // last GPS bearing (deg) updated while moving; fallback when heading is null
+    var mLastBearingMs as Number;       // timestamp of the last mLastBearing update (for 30s staleness cutoff)
 
     // Preallocated scratch buffers (avoid per-tick allocation -> heap fragmentation / crash).
     var mStoredT as Array<String>;        // CE storage text per slot
@@ -164,6 +167,9 @@ class BikeDataField extends WatchUi.DataField {
         mClimbCancelled = false;
         mClimbDurMs = 0;
         mCurPos = null;
+        mLastPosDeg = [null, null];
+        mLastBearing = null;
+        mLastBearingMs = 0;
         mSlotAscent = [0.0f, 0.0f];
         mSlotHrSum = [0.0f, 0.0f];
         mSlotHrN = [0, 0];
@@ -421,13 +427,14 @@ class BikeDataField extends WatchUi.DataField {
         }
         mRawAer = mRawAer + (dt * aWeight * AER_K).toFloat();
 
-        // Anaerobic: quadratic weighting above the anaerobic threshold
-        // (~78% HRR, approx Z4/Z5 boundary).  Short, hard efforts (frac
-        // near 1.0) dominate; easy riding contributes nothing.
-        var aneThresh = 0.78;
+        // Anaerobic: linear weighting above the anaerobic threshold
+        // (~72% HRR, low Z4).  Garmin credits Z4/Z5 time toward anaerobic TE
+        // with a near-linear ramp; the previous quadratic damping starved the
+        // accumulator for typical threshold efforts, reading several times low.
+        var aneThresh = 0.72;
         if (frac > aneThresh) {
             var aFrac = (frac - aneThresh) / (1.0 - aneThresh);   // 0..1
-            mRawAne = mRawAne + (dt * aFrac * aFrac * ANE_K).toFloat();
+            mRawAne = mRawAne + (dt * aFrac * ANE_K).toFloat();
         }
 
         // Map raw accumulators to saturated TE in 0..5 (diminishing returns).
@@ -476,6 +483,42 @@ class BikeDataField extends WatchUi.DataField {
         // auto-end checks) instead of allocating a fresh Position.getInfo() per
         // call -- per-tick allocation fragments the FR245 data-field heap.
         mCurPos = Position.getInfo();
+
+        // Update mLastBearing (fallback heading) from consecutive GPS positions.
+        // Position.heading is null when stopped; a bearing computed from two
+        // recent fixes survives a brief stop at the climb-start marker.
+        // Only update while moving (speed available and > ~1.4 m/s = 5 km/h);
+        // when stopped we keep the last good bearing so the auto-start direction
+        // check still works after a short pause to tap the start sequence.
+        if (mCurPos != null && (mCurPos has :position) && mCurPos.position != null) {
+            var deg = mCurPos.position.toDegrees();
+            var lat = deg[0].toFloat();
+            var lon = deg[1].toFloat();
+            var speedOk = false;
+            if ((mCurPos has :speed) && mCurPos.speed != null) {
+                speedOk = (mCurPos.speed.toFloat() > 1.4);
+            } else if (mLastPosDeg[0] != null && mLastPosDeg[1] != null) {
+                // No speed field: approximate by distance moved between ticks.
+                var dLat = (lat - mLastPosDeg[0].toFloat()) * 111000.0;
+                var dLon = (lon - mLastPosDeg[1].toFloat()) * 111000.0 * Math.cos(lat * 3.14159265 / 180.0);
+                speedOk = ((dLat * dLat + dLon * dLon) > 4.0);   // >2 m between ticks
+            }
+            if (speedOk && mLastPosDeg[0] != null && mLastPosDeg[1] != null) {
+                var lat1 = mLastPosDeg[0].toFloat() * 3.14159265 / 180.0;
+                var lon1 = mLastPosDeg[1].toFloat() * 3.14159265 / 180.0;
+                var lat2 = lat * 3.14159265 / 180.0;
+                var lon2 = lon * 3.14159265 / 180.0;
+                var dLon = lon2 - lon1;
+                var y = Math.sin(dLon) * Math.cos(lat2);
+                var x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLon);
+                var b = Math.atan2(y, x) * 180.0 / 3.14159265;
+                if (b < 0.0) { b = b + 360.0; }
+                mLastBearing = b;
+                mLastBearingMs = nowMs;
+            }
+            mLastPosDeg[0] = lat;
+            mLastPosDeg[1] = lon;
+        }
 
         // Smooth the barometric altitude (EMA) to cut jitter.
         var sAlt = pushAltAvg(alt.toFloat());
@@ -656,8 +699,18 @@ class BikeDataField extends WatchUi.DataField {
         if (mMarkerEndLat[s] == null || mMarkerEndLon[s] == null) { return null; }
         if (mCurPos == null || !(mCurPos has :position) || mCurPos.position == null) { return null; }
         // Position.Info nie zawsze ma heading; sprawdzamy has :heading.
-        if (!(mCurPos has :heading) || mCurPos.heading == null) { return null; }
-        var heading = mCurPos.heading.toFloat();  // stopnie, 0=polnoc, 90=wschod
+        // Gdy heading == null (zatrzymany przy starcie podjazdu), fallback do
+        // mLastBearing (ostatni bearing z dwu pozycji GPS, zapamietany gdy
+        // jedzlismy) -- tak auto-start moze sprawdzic kierunek po krotkim
+        // postoju na inicjacje przyciskami. Bearing wygasa po 30s stania.
+        var heading = null;
+        if ((mCurPos has :heading) && mCurPos.heading != null) {
+            heading = mCurPos.heading.toFloat();
+        } else if (mLastBearing != null && mLastBearingMs > 0
+                   && (System.getTimer() - mLastBearingMs) <= 30000) {
+            heading = mLastBearing;
+        }
+        if (heading == null) { return null; }
         // Wektor START -> END w stopniach (bearing).
         var lat1 = mMarkerLat[s].toFloat() * 3.14159265 / 180.0;
         var lon1 = mMarkerLon[s].toFloat() * 3.14159265 / 180.0;
@@ -952,6 +1005,9 @@ class BikeDataField extends WatchUi.DataField {
                 mLastClimbEndMs = 0;
                 mClimbCancelled = false;   // nowa sesja -> pozwól na auto-start
                 mAltStart = null;
+                mLastBearing = null;        // nowa sesja -> pelen reset GPS bearing
+                mLastBearingMs = 0;
+                mLastPosDeg = [null, null];
             }
             mPrevTimer = tt;
         }
@@ -967,6 +1023,9 @@ class BikeDataField extends WatchUi.DataField {
         //      5/6 can still arrive within their own gap budget.
         //   6 taps -> register + START P2 (immediately, no wait).
         //   2 taps while a climb is measuring -> END it (lock CE + END GPS).
+        //   4/6 taps ALWAYS override an active (auto or manual) climb:
+        //      redefineSlot() invalidates the slot's saved data mid-flight
+        //      and restarts it as a fresh manual registration.
         // Starting from timer-stopped, 4/6 taps both end in PAUSED state.
         if (info != null && info.timerState != null) {
             var ts = info.timerState;
@@ -981,17 +1040,19 @@ class BikeDataField extends WatchUi.DataField {
                     mPauseN = mPauseN + 1;
                 }
 
-                if (mClimbActive) {
+                if (mPauseN >= 6) {
+                    // 6 taps ALWAYS registers P2, overriding any active climb
+                    // (auto or manual) and invalidating its saved data mid-flight.
+                    redefineSlot(1, nowMs);   // register + start P2
+                    mPauseN = 0;
+                    mWaitSlotMs = 0;
+                } else if (mClimbActive) {
                     // 2 taps while measuring -> END the climb (save END GPS).
                     if (mPauseN == 2) {
                         lockClimb(nowMs, false);   // manual end
                         mPauseN = 0;
                         mWaitSlotMs = 0;
                     }
-                } else if (mPauseN >= 6) {
-                    redefineSlot(1, nowMs);   // 6 taps -> register + start P2
-                    mPauseN = 0;
-                    mWaitSlotMs = 0;
                 } else if (mPauseN >= 4) {
                     // 4th/5th tap: P1 candidate; deadline slides per tap so a
                     // 5th/6th tap can still switch the registration to P2.
@@ -1001,7 +1062,10 @@ class BikeDataField extends WatchUi.DataField {
             mPrevTimerState = ts;
         }
         // Commit P1 once no further tap arrives within CLIMB_SLOT_WAIT_MS.
-        if (mWaitSlotMs > 0 && !mClimbActive) {
+        // Works whether or not a climb is active: redefineSlot() wipes the
+        // slot's accumulated + saved data and (re)starts it, so a manual
+        // 4-tap sequence overrides an in-progress auto-started climb.
+        if (mWaitSlotMs > 0) {
             if (nowMs - mWaitSlotMs >= CLIMB_SLOT_WAIT_MS) {
                 redefineSlot(0, nowMs);   // register P1 (GPS marker + wipe)
                 mPauseN = 0;

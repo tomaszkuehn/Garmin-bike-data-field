@@ -85,6 +85,11 @@ accumulates only while the timer is ON (paused HR never pollutes the average).
 | **6 presses** | Register + start **P2** (immediately on the 6th press, no wait) |
 | **2 presses** (while measuring) | End climb: compute CE, save GPS END marker, store best CE |
 
+4/6-press registration **overrides an active climb** (auto or manual):
+`redefineSlot()` invalidates the slot's saved data mid-flight and restarts it
+as a fresh manual registration. Only 2 presses (end) is ignored during an
+active climb unless it is the manual end sequence.
+
 Registration clears the slot's data (fresh profile). The GPS START marker is
 saved for auto-start on future rides. No GPS fix → 2 short warning vibrations
 (measurement still starts, but no marker saved).
@@ -96,6 +101,15 @@ saved for auto-start on future rides. No GPS fix → 2 short warning vibrations
 | GPS matches saved **START** marker (<50m) | Auto-start measuring (double vibration) — gradient ignored |
 | GPS matches saved **END** marker (<50m, after 30s guard) | Auto-end: compute CE, compare to stored best (triple vibration) |
 | 2 presses (while measuring) | Manual end (double vibration) |
+
+Auto-start direction check uses `Position.heading` (GPS course over ground)
+when available. When the rider is stopped (heading == null, e.g. paused to tap
+the start sequence), the field falls back to `mLastBearing` — a bearing
+computed from the last two GPS fixes while moving. The fallback expires after
+30 s of standing (`mLastBearingMs`); beyond that the direction is unknown and
+the auto-start proceeds with probation (delayed direction check once moving
+again). This makes the direction check work after a brief stop at the climb
+start without a magnetometer (FR245 has none).
 
 No barometric end — a profile ends **only** via GPS END marker match or manual
 2-press, regardless of gradient. The 30s guard prevents instant end if START
@@ -155,13 +169,15 @@ version — no re-registration needed.
 
 ## Training Effect (TE)
 
-Computed from HR via Bannister TRIMP model (API 3.3.0 doesn't expose
-`aerobicTrainingEffect`/`anaerobicTrainingEffect`):
+Computed from HR via a zone-weighted time-integral with diminishing-returns
+saturation (API 3.3.0 doesn't expose `aerobicTrainingEffect`/`anaerobicTrainingEffect`):
+`TE = 5 × (1 − e^(−raw/scale))`.
 
-- **Aerobic TE**: `dt × HRfrac × 0.64 × e^(1.92×HRfrac) × AER_K`
-- **Anaerobic TE**: `dt × aFrac² × ANE_K` (only HR fraction > 0.9)
+- **Aerobic TE**: time-in-zone weighting (Z2 0.4, Z3–Z4 1.0, Z5+ 0.5), raw = Σ `dt × aWeight × AER_K`.
+- **Anaerobic TE**: **linear** weighting above 72% HRR (low Z4), raw = Σ `dt × aFrac × ANE_K`. The previous quadratic damping (`aFrac²`) starved the accumulator for typical Z4 threshold efforts and read several times low vs Garmin; linear weighting credits Z4/Z5 time the way Garmin does.
 - `expApprox()` — Taylor series (Math.exp unavailable in API 3.3.0).
 - HRmax = 171, HRrest = 50 (hardcoded — `mMaxHr`, `HR_REST`).
+- Calibration: 1 h Z3 ride (avg HR ~150) → aerobic 3.6 / anaerobic 2.2 on a real FR245.
 
 ## Energy optimization
 
@@ -216,7 +232,8 @@ DataField host requires.
 | `CLIMB_SLOT_WAIT_MS` | 2000 | Commit P1 if no press for this long after 4 taps (deadline slides per press) |
 | `CLIMB_END_GUARD_MS` | 30000 | Ignore GPS auto-end for this long after start |
 | `ALT_EMA_ALPHA` | 0.20 | EMA coefficient for barometric altitude smoothing |
-| `AER_K` / `ANE_K` | 0.001 / 0.0015 | TE calibration factors |
+| `AER_K` / `ANE_K` | 0.55 / 0.10 | TE calibration factors |
+| `AER_SCALE` / `ANE_SCALE` | 950 / 240 | TE saturating-raw scale (diminishing returns) |
 
 ## Key files
 
