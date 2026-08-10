@@ -104,11 +104,6 @@ class BikeDataField extends WatchUi.DataField {
     var mCurPos as Position.Info or Null;  // Position.getInfo() cached ONCE per tick (avoid per-tick alloc)
     var mCurLat as Float or Null;   // current GPS lat, set once per tick (avoid per-tick toDegrees alloc)
     var mCurLon as Float or Null;   // current GPS lon, set once per tick
-    var mLastLat as Float or Null;  // previous tick GPS lat (for lazy bearing in headingOkForSlot)
-    var mLastLon as Float or Null;  // previous tick GPS lon
-    var mLastBearing as Float or Null;  // last GPS bearing (deg) updated while moving; fallback when heading is null
-    var mLastBearingMs as Number;       // timestamp of the last mLastBearing update (for 30s staleness cutoff)
-    var mLastLatMs as Number;           // timestamp of the last lat/lon snapshot
 
     // Preallocated scratch buffers (avoid per-tick allocation -> heap fragmentation / crash).
     var mStoredT as Array<String>;        // CE storage text per slot
@@ -173,11 +168,6 @@ class BikeDataField extends WatchUi.DataField {
         mCurPos = null;
         mCurLat = null;
         mCurLon = null;
-        mLastLat = null;
-        mLastLon = null;
-        mLastBearing = null;
-        mLastBearingMs = 0;
-        mLastLatMs = 0;
         mSlotAscent = [0.0f, 0.0f];
         mSlotHrSum = [0.0f, 0.0f];
         mSlotHrN = [0, 0];
@@ -499,14 +489,6 @@ class BikeDataField extends WatchUi.DataField {
             mCurLon = deg[1].toFloat();
         }
 
-        // Snapshot last position for lazy bearing (computed on-demand in
-        // headingOkForSlot, not per tick).  Two scalar assignments only --
-        // no Math.* calls, no array boxing, no per-tick allocation beyond
-        // the single toDegrees() above.
-        mLastLat = mCurLat;
-        mLastLon = mCurLon;
-        mLastLatMs = nowMs;
-
         // Smooth the barometric altitude (EMA) to cut jitter.
         var sAlt = pushAltAvg(alt.toFloat());
         mAltEma = sAlt;
@@ -682,38 +664,8 @@ class BikeDataField extends WatchUi.DataField {
         if (mMarkerEndLat[s] == null || mMarkerEndLon[s] == null) { return null; }
         if (mCurLat == null || mCurLon == null) { return null; }
         // Position.Info nie zawsze ma heading; sprawdzamy has :heading.
-        // Gdy heading == null (zatrzymany przy starcie podjazdu), obliczamy
-        // bearing leniwie z ostatnich dwoch pozycji GPS (tylko na zadanie
-        // auto-startu, nie co tick).  Bearing wygasa po 30s stania.
-        var heading = null;
-        if ((mCurPos has :heading) && mCurPos.heading != null) {
-            heading = mCurPos.heading.toFloat();
-        } else if (mCurLat != null && mCurLon != null
-                   && mLastLat != null && mLastLon != null
-                   && mLastLatMs > 0
-                   && (System.getTimer() - mLastLatMs) <= 30000) {
-            // Bearing from consecutive GPS fixes -- computed ONCE here,
-            // cached in mLastBearing for reuse within the same auto-start check.
-            // Only valid when positions differ (rider was moving before stop).
-            var dLat = (mCurLat.toFloat() - mLastLat.toFloat()) * 111000.0;
-            var dLon = (mCurLon.toFloat() - mLastLon.toFloat()) * 111000.0
-                       * Math.cos(mCurLat.toFloat() * 3.14159265 / 180.0);
-            if ((dLat * dLat + dLon * dLon) > 4.0) {   // >2 m moved between ticks
-                var lat1 = mLastLat.toFloat() * 3.14159265 / 180.0;
-                var lon1 = mLastLon.toFloat() * 3.14159265 / 180.0;
-                var lat2 = mCurLat.toFloat() * 3.14159265 / 180.0;
-                var lon2 = mCurLon.toFloat() * 3.14159265 / 180.0;
-                var dL = lon2 - lon1;
-                var y = Math.sin(dL) * Math.cos(lat2);
-                var x = Math.cos(lat1) * Math.sin(lat2) - Math.sin(lat1) * Math.cos(lat2) * Math.cos(dL);
-                var b = Math.atan2(y, x) * 180.0 / 3.14159265;
-                if (b < 0.0) { b = b + 360.0; }
-                heading = b;
-                mLastBearing = b;
-                mLastBearingMs = System.getTimer();
-            }
-        }
-        if (heading == null) { return null; }
+        if (!(mCurPos has :heading) || mCurPos.heading == null) { return null; }
+        var heading = mCurPos.heading.toFloat();
         // Wektor START -> END w stopniach (bearing).
         var lat1 = mMarkerLat[s].toFloat() * 3.14159265 / 180.0;
         var lon1 = mMarkerLon[s].toFloat() * 3.14159265 / 180.0;
@@ -1008,11 +960,6 @@ class BikeDataField extends WatchUi.DataField {
                 mLastClimbEndMs = 0;
                 mClimbCancelled = false;   // nowa sesja -> pozwól na auto-start
                 mAltStart = null;
-                mLastBearing = null;        // nowa sesja -> pelen reset GPS bearing
-                mLastBearingMs = 0;
-                mLastLat = null;
-                mLastLon = null;
-                mLastLatMs = 0;
             }
             mPrevTimer = tt;
         }
